@@ -231,6 +231,8 @@ pub mod can_err {
 
     /// `data[2]` and `data[3]` of a [`PROT`] error frame.
     pub mod prot {
+        /// `data[2]`: a bit error, not saying which way.
+        pub const BIT: u8 = 0x01;
         /// `data[2]`: a form error.
         pub const FORM: u8 = 0x02;
         /// `data[2]`: a stuff error.
