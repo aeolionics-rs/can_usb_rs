@@ -144,8 +144,8 @@ pub mod feature {
     /// frame's transmission has ended, so an echo means acknowledged on the
     /// bus unless it says otherwise (candleLight echoes a frame as it queues
     /// it); as a mode, an echo of a frame not sent says so, with
-    /// [`frame_flag::TX_FAILED`] and the reason in its first data byte
-    /// ([`tx_failed`]). Bit 28 keeps clear of both ends of the range, where
+    /// [`frame_flag::TX_FAILED`](crate::frame_flag::TX_FAILED) and the reason in its first data byte
+    /// ([`tx_failed`](crate::tx_failed)). Bit 28 keeps clear of both ends of the range, where
     /// others' extensions may grow.
     pub const TX_CONFIRMATION: u32 = 1 << 28;
 }
@@ -160,8 +160,8 @@ pub mod frame_flag {
     pub const BRS: u8 = 1 << 2;
     /// Error state indicator (CAN FD).
     pub const ESI: u8 = 1 << 3;
-    /// On an echo, with [`feature::TX_CONFIRMATION`] on: the frame was not
-    /// sent, for the reason in `data[0]` ([`tx_failed`]). An extension of
+    /// On an echo, with [`feature::TX_CONFIRMATION`](crate::feature::TX_CONFIRMATION) on: the frame was not
+    /// sent, for the reason in `data[0]` ([`tx_failed`](crate::tx_failed)). An extension of
     /// ferrocan's.
     pub const TX_FAILED: u8 = 1 << 7;
 }
@@ -174,7 +174,7 @@ pub mod tx_failed {
     pub const GAVE_UP: u8 = 1;
     /// Dropped on going bus-off.
     pub const BUS_OFF: u8 = 2;
-    /// Aborted ([`Request::Abort`]), before its transmission started.
+    /// Aborted ([`Request::Abort`](crate::Request::Abort)), before its transmission started.
     pub const ABORTED: u8 = 3;
     /// The controller's report of the transmission was lost: it may have
     /// been sent.
