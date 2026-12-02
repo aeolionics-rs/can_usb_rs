@@ -340,9 +340,11 @@ impl<Si: Sink<KvaserMessage, Error = std::io::Error> + Unpin + Send> Transmitter
         self.permits.acquire().await.map_err(|_| Error::DeviceClosed)?.forget();
         let mut sink = self.sink.lock().await;
         let transaction = self.outstanding.lock().unwrap().allocate();
+        let msg_flags = if frame.is_remote_frame() { flags::REMOTE_FRAME } else { 0 };
+        let dlc = u8::try_from(frame.dlc()).expect("a classic DLC is at most 15");
         let msg = match frame.id() {
-            CanId::Standard(id) => KvaserMessage::TransmitStandard(TransmitMessage::standard(0, transaction, id, frame.data(), 0)),
-            CanId::Extended(id) => KvaserMessage::TransmitExtended(TransmitMessage::extended(0, transaction, id, frame.data(), 0)),
+            CanId::Standard(id) => KvaserMessage::TransmitStandard(TransmitMessage::standard(0, transaction, id, frame.data(), msg_flags).with_dlc(dlc)),
+            CanId::Extended(id) => KvaserMessage::TransmitExtended(TransmitMessage::extended(0, transaction, id, frame.data(), msg_flags).with_dlc(dlc)),
         };
         sink.send(msg).await.inspect_err(|_| self.acknowledge(transaction)).map_err(Into::into)
     }
@@ -396,18 +398,17 @@ impl ReceiveChannel {
     }
 }
 
-/// Convert a received message to a CAN data frame.
+/// Convert a received message to a CAN frame, data or remote, with its DLC as received.
 ///
-/// Returns `None` for other messages, and for error and remote frames which [`CanFrame`] cannot represent.
+/// Returns `None` for other messages, and for error frames.
 fn received_frame(msg: KvaserMessage) -> Option<Timestamped<CanFrame, u64>> {
-    let (msg_flags, timestamp, id, data) = match &msg {
+    let (msg_flags, timestamp, id, dlc, data) = match &msg {
         KvaserMessage::LogMessage { flags, timestamp, extended, id, dlc, data, .. } => {
             let id = if *extended { CanId::Extended(*id) } else { CanId::Standard((*id & 0x7ff) as u16) };
-            let len = (*dlc as usize).min(8).min(data.len());
-            (*flags, *timestamp, id, &data[..len])
+            (*flags, *timestamp, id, (*dlc).min(15), data.as_slice())
         }
-        KvaserMessage::ReceiveStandard(rx) => (rx.flags(), rx.timestamp(), CanId::Standard(rx.standard_id()), rx.data()),
-        KvaserMessage::ReceiveExtended(rx) => (rx.flags(), rx.timestamp(), CanId::Extended(rx.extended_id()), rx.data()),
+        KvaserMessage::ReceiveStandard(rx) => (rx.flags(), rx.timestamp(), CanId::Standard(rx.standard_id()), rx.dlc(), rx.data()),
+        KvaserMessage::ReceiveExtended(rx) => (rx.flags(), rx.timestamp(), CanId::Extended(rx.extended_id()), rx.dlc(), rx.data()),
         _ => {
             debug!("ReceiveChannel ignoring message: {:?}", msg);
             return None;
@@ -417,11 +418,14 @@ fn received_frame(msg: KvaserMessage) -> Option<Timestamped<CanFrame, u64>> {
         warn!("ReceiveChannel ignoring error frame (flags {:02X})", msg_flags);
         return None;
     }
-    if msg_flags & flags::REMOTE_FRAME != 0 {
-        debug!("ReceiveChannel ignoring remote frame {:X?}", id);
-        return None;
-    }
-    CanFrame::new(id, data).map(|frame| Timestamped::new(frame, timestamp))
+    let dlc = usize::from(dlc);
+    let frame = if msg_flags & flags::REMOTE_FRAME != 0 {
+        CanFrame::new_remote(id, dlc)
+    } else {
+        // 9 to 15 mean 8 bytes.
+        data.get(..dlc.min(8)).and_then(|data| CanFrame::new_with_dlc(id, data, dlc))
+    };
+    frame.map(|frame| Timestamped::new(frame, timestamp))
 }
 
 impl AsyncReceive for ReceiveChannel {
@@ -484,6 +488,29 @@ mod tests {
     fn test_received_frame_dlc_over_8() {
         let frame = received_frame(log_message(0, false, 0x123, 15)).unwrap();
         assert_eq!(frame.frame().data(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(frame.frame().dlc(), 15);
+    }
+
+    #[test]
+    fn test_received_remote_frame() {
+        let frame = received_frame(log_message(flags::REMOTE_FRAME, true, 0x12345, 3)).unwrap();
+        assert_eq!(*frame.frame(), CanFrame::new_remote(CanId::Extended(0x12345), 3).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_transmit_remote_and_long_dlc() {
+        use deku::DekuContainerWrite;
+        let (mut tx, _rx, messages, mut sent) = test_channels(2);
+        tx.transmit(&CanFrame::new_remote(CanId::Standard(0x123), 4).unwrap()).await.unwrap();
+        tx.transmit(&CanFrame::new_with_dlc(CanId::Extended(0x12345), &[1; 8], 12).unwrap()).await.unwrap();
+        messages.unbounded_send(ack(0)).unwrap();
+        // The message bytes: the id, channel, transaction, 14 bytes of identifier, DLC and data, a pad byte, and the flags.
+        let Some(remote) = sent.next().await else { panic!("a message") };
+        let remote = remote.to_bytes().unwrap();
+        assert_eq!((remote[8], remote[18]), (4, flags::REMOTE_FRAME));
+        let Some(long) = sent.next().await else { panic!("a message") };
+        let long = long.to_bytes().unwrap();
+        assert_eq!((long[8], long[18], &long[9..17]), (12, 0, &[1u8; 8][..]));
     }
 
     type Messages = futures::channel::mpsc::UnboundedSender<Result<KvaserMessage, std::io::Error>>;
@@ -619,10 +646,9 @@ mod tests {
     }
 
     #[test]
-    fn test_received_frame_skips_error_and_remote() {
+    fn test_received_frame_skips_errors() {
         assert!(received_frame(log_message(flags::ERROR_FRAME, false, 0x123, 3)).is_none());
         assert!(received_frame(log_message(flags::OVERRUN, false, 0x123, 3)).is_none());
-        assert!(received_frame(log_message(flags::REMOTE_FRAME, false, 0x123, 3)).is_none());
         assert!(received_frame(KvaserMessage::ResetCard { transaction: 0 }).is_none());
     }
 }
