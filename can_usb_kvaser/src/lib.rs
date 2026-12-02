@@ -7,7 +7,8 @@
 //!
 //! The implementation targets `async` operation in a `std` environment, supporting both the
 //! [`Sink`] and [`Stream`] traits and
-//! the [`AsyncTransmit`] and [`AsyncReceive`] traits from [`can_hal::async_channel`].
+//! the [`AsyncTransmit`] and [`AsyncReceive`] traits from [`can_hal::async_channel`], with [`BusStatus`]
+//! on both channels.
 //!
 //! # Futures
 //! The [`Sink`] and [`Stream`] implementations exchange raw [`KvaserMessage`]s and do not flow control
@@ -56,7 +57,7 @@ pub use enumeration::{DeviceInfo, list_devices};
 use message::*;
 
 use can_hal::async_channel::{AsyncReceive, AsyncTransmit};
-use can_hal::{CanFrame, CanId, Timestamped};
+use can_hal::{BusState, BusStatus, CanFrame, CanId, ErrorCounters, Timestamped};
 use codec::KvaserCodec;
 use core::time::Duration;
 use futures::{Sink, SinkExt, Stream, StreamExt};
@@ -65,7 +66,7 @@ use nusb::transfer::{Bulk, In, Out};
 use std::collections::HashSet;
 use std::fmt::{Debug, Display, Formatter};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Semaphore, mpsc};
@@ -75,11 +76,16 @@ use tracing::{debug, warn};
 /// Time to wait for the device to respond to a request.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How often the device is asked for its chip state while it reports errors, or its last report was anything
+/// but error active with both counters at 0: it doesn't report a change of state on its own.
+const STATE_POLL: Duration = Duration::from_millis(250);
+
 /// Maximum number of received frames queued for the [`AsyncReceive`] channel.
 const RECEIVE_QUEUE_LEN: usize = 1024;
 
 /// CAN Errors, including wrapper for I/O and USB errors from dependencies.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// The device did not respond to a request in time.
     Timeout,
@@ -89,6 +95,8 @@ pub enum Error {
     IoError(std::io::Error),
     /// A USB error opening or configuring the device.
     UsbError(nusb::Error),
+    /// The device doesn't report what was asked for.
+    Unsupported,
 }
 
 impl Display for Error {
@@ -98,6 +106,7 @@ impl Display for Error {
             Error::DeviceClosed => write!(f, "device closed"),
             Error::IoError(e) => write!(f, "I/O error: {e}"),
             Error::UsbError(e) => write!(f, "USB error: {e}"),
+            Error::Unsupported => write!(f, "the device doesn't report this"),
         }
     }
 }
@@ -217,9 +226,16 @@ impl KvaserLeaf {
     /// A background task processes received messages so acknowledgements are handled even if the
     /// receive channel is not polled. Up to 1024 received frames are queued, after which new frames are dropped.
     ///
+    /// Both channels implement [`BusStatus`]: the bus state as the device last reported it, in its chip state
+    /// and CAN error event messages, and error active until it reports. Their error counters are
+    /// [`Error::Unsupported`]: a Leaf Light v2 reports both as 0 even when error passive.
+    /// The device sends error frames but not its state when errors happen, nor when the state improves, so
+    /// while it reports error frames, or its last report was anything but error active with both counters at 0,
+    /// it is asked for its state every 250 ms.
+    ///
     /// # Panics
     /// Panics if called outside a Tokio runtime.
-    pub fn channels(self) -> (impl AsyncTransmit<Error = Error>, impl AsyncReceive<Error = Error, Timestamp = u64>) {
+    pub fn channels(self) -> (impl AsyncTransmit<Error = Error> + BusStatus<Error = Error>, impl AsyncReceive<Error = Error, Timestamp = u64> + BusStatus<Error = Error>) {
         let (transmit, receive, task) = flow_controlled(self.sink, self.stream, self.max_outstanding_tx);
         tokio::spawn(task);
         (transmit, receive)
@@ -250,25 +266,46 @@ where
     });
     let (frames, received) = mpsc::channel(RECEIVE_QUEUE_LEN);
     let (transmit_open, transmit_closed) = mpsc::channel(1);
-    let task = process_received(stream, transmitter.clone(), frames, transmit_closed);
-    (TransmitChannel { transmitter, _open: transmit_open }, ReceiveChannel(received), task)
+    let bus = Arc::new(Bus::default());
+    let task = process_received(stream, transmitter.clone(), bus.clone(), frames, transmit_closed);
+    (
+        TransmitChannel {
+            transmitter,
+            bus: bus.clone(),
+            _open: transmit_open,
+        },
+        ReceiveChannel { received, bus },
+        task,
+    )
 }
 
 /// Process received messages, handling acknowledgements and queuing frames for the [`ReceiveChannel`].
 ///
 /// Frames are dropped when the queue is full so that acknowledgements are still processed if the application is not receiving.
 /// Returns when the stream ends, or both channels have been dropped (`transmit_closed` completes when the [`TransmitChannel`] is dropped).
-async fn process_received<Si, St>(mut stream: St, transmitter: Arc<Transmitter<Si>>, frames: mpsc::Sender<ReceiveResult>, mut transmit_closed: mpsc::Receiver<()>)
+async fn process_received<Si, St>(mut stream: St, transmitter: Arc<Transmitter<Si>>, bus: Arc<Bus>, frames: mpsc::Sender<ReceiveResult>, mut transmit_closed: mpsc::Receiver<()>)
 where
     Si: Sink<KvaserMessage, Error = std::io::Error> + Unpin + Send,
     St: Stream<Item = Result<KvaserMessage, std::io::Error>> + Unpin,
 {
+    let mut poll = tokio::time::interval(STATE_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut errors_seen = false;
     loop {
         let result = tokio::select! {
             result = stream.next() => match result {
                 Some(result) => result,
                 None => break,
             },
+            _ = poll.tick() => {
+                if errors_seen || bus.get() != (BusState::ErrorActive, ErrorCounters { transmit: 0, receive: 0 }) {
+                    errors_seen = false;
+                    if let Err(e) = transmitter.request_chip_state().await {
+                        warn!("Failed to ask for the chip state: {}", e);
+                    }
+                }
+                continue;
+            }
             _ = async {
                 frames.closed().await;
                 transmit_closed.recv().await
@@ -276,11 +313,15 @@ where
         };
         match result {
             Ok(KvaserMessage::TransmitAcknowledge { transaction, .. }) => transmitter.acknowledge(transaction),
-            Ok(KvaserMessage::ChipState { bus_status: status, .. } | KvaserMessage::CanErrorEvent { bus_status: status, .. }) if status & (bus_status::BUS_OFF | bus_status::BUS_RESET) != 0 => {
-                // Messages waiting to be sent will not be acknowledged, so discard them.
-                warn!("Bus off (status {:02X})", status);
-                if let Err(e) = transmitter.discard_outstanding().await {
-                    warn!("Failed to flush transmit queue: {}", e);
+            Ok(KvaserMessage::ChipState { tx_errors, rx_errors, bus_status: status, .. } | KvaserMessage::CanErrorEvent { tx_errors, rx_errors, bus_status: status, .. }) => {
+                debug!("Bus status {:02X}, error counters {}/{}", status, tx_errors, rx_errors);
+                bus.update(status, ErrorCounters { transmit: tx_errors, receive: rx_errors });
+                if status & (bus_status::BUS_OFF | bus_status::BUS_RESET) != 0 {
+                    // Messages waiting to be sent will not be acknowledged, so discard them.
+                    warn!("Bus off (status {:02X})", status);
+                    if let Err(e) = transmitter.discard_outstanding().await {
+                        warn!("Failed to flush transmit queue: {}", e);
+                    }
                 }
             }
             Ok(KvaserMessage::ChipStopped { .. }) => {
@@ -289,6 +330,7 @@ where
                 }
             }
             Ok(msg) => {
+                errors_seen |= is_error_frame(&msg);
                 if let Some(frame) = received_frame(msg)
                     && let Err(TrySendError::Full(_)) = frames.try_send(Ok(frame))
                 {
@@ -303,6 +345,35 @@ where
     }
     // No more acknowledgements will arrive, so fail any waiting transmits.
     transmitter.permits.close();
+}
+
+/// The bus state and error counters as the device last reported them. The counters aren't given out (see
+/// [`KvaserLeaf::channels`]); a device that does report them is asked for its state until they are back at 0.
+struct Bus(Mutex<(BusState, ErrorCounters)>);
+
+impl Default for Bus {
+    fn default() -> Self {
+        Bus(Mutex::new((BusState::ErrorActive, ErrorCounters { transmit: 0, receive: 0 })))
+    }
+}
+
+impl Bus {
+    /// Keep the state a chip state or CAN error event reports. The device sets its passive bit at the
+    /// warning limit (96), so [`BusState::ErrorPassive`] can come with counters under 128.
+    fn update(&self, status: u8, counters: ErrorCounters) {
+        let state = if status & (bus_status::BUS_OFF | bus_status::BUS_RESET) != 0 {
+            BusState::BusOff
+        } else if status & bus_status::BUS_PASSIVE != 0 {
+            BusState::ErrorPassive
+        } else {
+            BusState::ErrorActive
+        };
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (state, counters);
+    }
+
+    fn get(&self) -> (BusState, ErrorCounters) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Transaction ids of messages awaiting acknowledgement.
@@ -349,6 +420,12 @@ impl<Si: Sink<KvaserMessage, Error = std::io::Error> + Unpin + Send> Transmitter
         sink.send(msg).await.inspect_err(|_| self.acknowledge(transaction)).map_err(Into::into)
     }
 
+    /// Ask the device for its chip state, which it answers with a [`KvaserMessage::ChipState`].
+    async fn request_chip_state(&self) -> Result<(), Error> {
+        let mut sink = self.sink.lock().await;
+        sink.send(KvaserMessage::GetChipState { transaction: 0, channel: 0 }).await.map_err(Into::into)
+    }
+
     /// Release the permit for an acknowledged message. Acknowledgements for unknown transactions are ignored.
     fn acknowledge(&self, transaction: u8) {
         if self.outstanding.lock().unwrap().transactions.remove(&transaction) {
@@ -378,6 +455,7 @@ impl<Si: Sink<KvaserMessage, Error = std::io::Error> + Unpin + Send> Transmitter
 
 struct TransmitChannel<Si> {
     transmitter: Arc<Transmitter<Si>>,
+    bus: Arc<Bus>,
     /// Closed when the channel is dropped, so the task processing received messages can stop.
     _open: mpsc::Sender<()>,
 }
@@ -390,12 +468,51 @@ impl<Si: Sink<KvaserMessage, Error = std::io::Error> + Unpin + Send> AsyncTransm
     }
 }
 
-struct ReceiveChannel(mpsc::Receiver<ReceiveResult>);
+impl<Si> BusStatus for TransmitChannel<Si> {
+    type Error = Error;
+
+    fn bus_state(&self) -> Result<BusState, Error> {
+        Ok(self.bus.get().0)
+    }
+
+    /// [`Error::Unsupported`]: see [`KvaserLeaf::channels`].
+    fn error_counters(&self) -> Result<ErrorCounters, Error> {
+        Err(Error::Unsupported)
+    }
+}
+
+struct ReceiveChannel {
+    received: mpsc::Receiver<ReceiveResult>,
+    bus: Arc<Bus>,
+}
 
 impl ReceiveChannel {
     async fn receive(&mut self) -> ReceiveResult {
-        self.0.recv().await.unwrap_or(Err(Error::DeviceClosed))
+        self.received.recv().await.unwrap_or(Err(Error::DeviceClosed))
     }
+}
+
+impl BusStatus for ReceiveChannel {
+    type Error = Error;
+
+    fn bus_state(&self) -> Result<BusState, Error> {
+        Ok(self.bus.get().0)
+    }
+
+    /// [`Error::Unsupported`]: see [`KvaserLeaf::channels`].
+    fn error_counters(&self) -> Result<ErrorCounters, Error> {
+        Err(Error::Unsupported)
+    }
+}
+
+/// Whether a message is an error frame, which the device sends for each error it sees.
+fn is_error_frame(msg: &KvaserMessage) -> bool {
+    let msg_flags = match msg {
+        KvaserMessage::LogMessage { flags, .. } => *flags,
+        KvaserMessage::ReceiveStandard(rx) | KvaserMessage::ReceiveExtended(rx) => rx.flags(),
+        _ => return false,
+    };
+    msg_flags & flags::ERROR_FRAME != 0
 }
 
 /// Convert a received message to a CAN frame, data or remote, with its DLC as received.
@@ -415,7 +532,7 @@ fn received_frame(msg: KvaserMessage) -> Option<Timestamped<CanFrame, u64>> {
         }
     };
     if msg_flags & (flags::ERROR_FRAME | flags::OVERRUN | flags::NERR) != 0 {
-        warn!("ReceiveChannel ignoring error frame (flags {:02X})", msg_flags);
+        debug!("ReceiveChannel ignoring error frame (flags {:02X})", msg_flags);
         return None;
     }
     let dlc = usize::from(dlc);
@@ -517,7 +634,7 @@ mod tests {
 
     /// Create flow-controlled channels over in-memory queues, returning the channels,
     /// a sender to inject received messages and a receiver for transmitted messages.
-    fn test_channels(max_outstanding_tx: u16) -> (impl AsyncTransmit<Error = Error>, ReceiveChannel, Messages, futures::channel::mpsc::UnboundedReceiver<KvaserMessage>) {
+    fn test_channels(max_outstanding_tx: u16) -> (impl AsyncTransmit<Error = Error> + BusStatus<Error = Error>, ReceiveChannel, Messages, futures::channel::mpsc::UnboundedReceiver<KvaserMessage>) {
         let (sink, sent) = futures::channel::mpsc::unbounded();
         let sink = sink.sink_map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         let (messages, stream) = futures::channel::mpsc::unbounded();
@@ -532,6 +649,71 @@ mod tests {
 
     fn chip_state(bus_status: u8) -> Result<KvaserMessage, std::io::Error> {
         Ok(KvaserMessage::ChipState { transaction: 0, channel: 0, timestamp: 0, tx_errors: 0, rx_errors: 0, bus_status })
+    }
+
+    fn error_event(tx_errors: u8, rx_errors: u8, bus_status: u8) -> Result<KvaserMessage, std::io::Error> {
+        Ok(KvaserMessage::CanErrorEvent {
+            transaction: 0,
+            flags: 0,
+            timestamp: 0,
+            channel: 0,
+            tx_errors,
+            rx_errors,
+            bus_status,
+            error_factor: 0,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_errors_bring_chip_state_requests() {
+        let (_tx, rx, messages, mut sent) = test_channels(1);
+        async fn next(sent: &mut futures::channel::mpsc::UnboundedReceiver<KvaserMessage>) -> Result<Option<KvaserMessage>, tokio::time::error::Elapsed> {
+            tokio::time::timeout(STATE_POLL * 2, sent.next()).await
+        }
+        assert!(next(&mut sent).await.is_err(), "nothing asked on a healthy bus");
+
+        messages.unbounded_send(Ok(log_message(flags::ERROR_FRAME, false, 0, 0))).unwrap();
+        assert!(matches!(next(&mut sent).await, Ok(Some(KvaserMessage::GetChipState { .. }))), "an error frame brings a request");
+        messages.unbounded_send(error_event(128, 0, bus_status::BUS_ERROR | bus_status::BUS_PASSIVE)).unwrap();
+        assert!(matches!(next(&mut sent).await, Ok(Some(KvaserMessage::GetChipState { .. }))), "asked again while passive");
+
+        messages.unbounded_send(chip_state(0)).unwrap();
+        tokio::time::timeout(WAIT, async {
+            while rx.bus_state().unwrap() != BusState::ErrorActive {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // A request may have gone just before the answer was taken; then no more.
+        _ = next(&mut sent).await;
+        assert!(next(&mut sent).await.is_err(), "no requests once active with counters at 0");
+    }
+
+    #[tokio::test]
+    async fn test_bus_status_as_reported() {
+        let (tx, rx, messages, _sent) = test_channels(1);
+        assert_eq!((tx.bus_state().unwrap(), rx.bus_state().unwrap()), (BusState::ErrorActive, BusState::ErrorActive));
+        assert!(matches!(tx.error_counters(), Err(Error::Unsupported)));
+        assert!(matches!(rx.error_counters(), Err(Error::Unsupported)));
+        // Each report replaces the last; the receive task takes them in order, so wait for the last to land.
+        // Each state differs from the one before, so that its arrival can be seen.
+        let reports = [
+            (error_event(100, 3, bus_status::BUS_ERROR | bus_status::BUS_PASSIVE), BusState::ErrorPassive),
+            (error_event(255, 0, bus_status::BUS_OFF), BusState::BusOff),
+            (error_event(5, 1, bus_status::BUS_ERROR), BusState::ErrorActive),
+            (chip_state(bus_status::BUS_RESET), BusState::BusOff),
+        ];
+        for (report, state) in reports {
+            messages.unbounded_send(report).unwrap();
+            tokio::time::timeout(WAIT, async {
+                while (rx.bus_state().unwrap(), tx.bus_state().unwrap()) != (state, state) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the report should be kept");
+        }
     }
 
     /// Returns the transaction id of a transmitted message.
@@ -585,7 +767,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_bus_off_discards_outstanding() {
-        let (mut tx, _rx, messages, mut sent) = test_channels(1);
+        let (mut tx, _rx, messages, sent) = test_channels(1);
+        // The requests for the chip state that the passive state brings aren't this test's.
+        let mut sent = sent.filter(|msg| futures::future::ready(!matches!(msg, KvaserMessage::GetChipState { .. })));
         let frame = CanFrame::new(CanId::Standard(0x123), b"data").unwrap();
         tx.transmit(&frame).await.unwrap();
         assert_eq!(transaction(sent.next().await), 0);
