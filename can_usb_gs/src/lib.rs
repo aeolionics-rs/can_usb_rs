@@ -13,7 +13,7 @@
 //! and its timestamp come back as a [`Confirmation`]: the time on the bus or
 //! the time queued, as the firmware decides, and with ferrocan's transmit
 //! confirmation a frame not sent fails with the reason) and a
-//! [`Receiver`] (frames, remote frames and error frames as [`Event`]s, and
+//! [`Receiver`] (frames, remote frames among them, and error frames as [`Event`]s, and
 //! the bus state they report). It needs a tokio runtime.
 //!
 //! ```no_run

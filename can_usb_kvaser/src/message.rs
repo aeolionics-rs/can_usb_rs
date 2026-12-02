@@ -110,6 +110,15 @@ impl TransmitMessage {
         TransmitMessage { channel, transaction, raw_data, flags }
     }
 
+    /// Sets the DLC sent, which is the data's length otherwise: for a remote frame
+    /// ([`flags::REMOTE_FRAME`]), the length it asks for, or 9 to 15 for 8 bytes of data.
+    #[must_use]
+    pub fn with_dlc(mut self, dlc: u8) -> Self {
+        assert!(dlc <= 15);
+        self.raw_data[5] = dlc;
+        self
+    }
+
     /// Returns the transaction id, which is returned in the [`KvaserMessage::TransmitAcknowledge`].
     pub fn transaction(&self) -> u8 {
         self.transaction
@@ -150,6 +159,12 @@ impl ReceiveMessage {
     /// Returns the identifier of an extended (29-bit) message.
     pub fn extended_id(&self) -> u32 {
         (self.raw_data[0] as u32 & 0x1f) << 24 | (self.raw_data[1] as u32 & 0x3f) << 18 | (self.raw_data[2] as u32 & 0x0f) << 14 | (self.raw_data[3] as u32) << 6 | (self.raw_data[4] as u32 & 0x3f)
+    }
+
+    /// Returns the DLC as received (0 to 15): 9 to 15 mean 8 bytes of data, and a remote
+    /// frame's is the length it asks for.
+    pub fn dlc(&self) -> u8 {
+        self.raw_data[5] & 0x0f
     }
 
     /// Returns the message data.
@@ -405,6 +420,17 @@ mod tests {
         let Ok(KvaserMessage::ReceiveExtended(msg)) = KvaserMessage::try_from(&bytes[..]) else { panic!("expected ReceiveExtended") };
         assert_eq!(msg.extended_id(), 0x12345);
         assert_eq!(msg.flags(), flags::REMOTE_FRAME);
+        assert_eq!(msg.dlc(), 8);
         assert_eq!(msg.data(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn test_transmit_with_dlc() {
+        let msg = TransmitMessage::standard(0, 7, 0x123, &[], flags::REMOTE_FRAME).with_dlc(4);
+        assert_eq!(msg.raw_data[5], 4);
+        assert_eq!(msg.flags, flags::REMOTE_FRAME);
+        let msg = TransmitMessage::extended(0, 7, 0x12345, &[1; 8], 0).with_dlc(12);
+        assert_eq!(msg.raw_data[5], 12);
+        assert_eq!(&msg.raw_data[6..], &[1; 8]);
     }
 }

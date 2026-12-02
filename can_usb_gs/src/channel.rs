@@ -153,17 +153,8 @@ pub struct ErrorFrame {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Event {
-    /// A frame from the bus.
+    /// A frame from the bus: data or remote, classic or FD.
     Received(Timestamped<Frame, Timestamp>),
-    /// A remote frame from the bus, which can-hal's frames can't carry.
-    Remote {
-        /// Its identifier.
-        id: CanId,
-        /// Its DLC.
-        dlc: u8,
-        /// When.
-        timestamp: Timestamp,
-    },
     /// A change of bus state or a bus error.
     Error(ErrorFrame),
 }
@@ -694,13 +685,16 @@ fn handle(host: &HostFrame, timestamp: Timestamp, shared: &Shared) -> Option<Eve
         CanId::new_standard(u16::try_from(host.can_id & can_id::SFF_MASK).expect("11 bits"))
     }
     .expect("masked to range");
-    if host.can_id & can_id::RTR != 0 {
-        return Some(Event::Remote { id, dlc: host.can_dlc, timestamp });
-    }
     let frame = if host.is_fd() {
         Frame::Fd(CanFdFrame::new(id, &host.data[..fd_len(host.can_dlc)], host.flags & frame_flag::BRS != 0, host.flags & frame_flag::ESI != 0).expect("an FD length"))
     } else {
-        Frame::Can(CanFrame::new(id, &host.data[..usize::from(host.can_dlc.min(8))]).expect("at most 8 bytes"))
+        // A classic frame's DLC as it was on the wire: 9 to 15 mean 8 bytes.
+        let dlc = usize::from(host.can_dlc.min(15));
+        if host.can_id & can_id::RTR != 0 {
+            Frame::Can(CanFrame::new_remote(id, dlc).expect("a DLC of at most 15"))
+        } else {
+            Frame::Can(CanFrame::new_with_dlc(id, &host.data[..dlc.min(8)], dlc).expect("a DLC of at most 15 and its bytes"))
+        }
     };
     Some(Event::Received(Timestamped::new(frame, timestamp)))
 }
@@ -728,14 +722,17 @@ fn update_bus(class: u32, data: [u8; 8], shared: &Shared) {
 
 /// A can-hal frame as `gs_usb` sends it.
 fn to_host(frame: &Frame, echo_id: u32, channel: u8) -> HostFrame {
-    let id = match frame.id() {
+    let mut id = match frame.id() {
         CanId::Standard(id) => u32::from(id),
         CanId::Extended(id) => id | can_id::EFF,
     };
+    if frame.is_remote_frame() {
+        id |= can_id::RTR;
+    }
     let mut data = [0; 64];
     data[..frame.len()].copy_from_slice(frame.data());
     let (can_dlc, flags) = match frame {
-        Frame::Can(f) => (u8::try_from(f.len()).expect("at most 8"), 0),
+        Frame::Can(f) => (u8::try_from(f.dlc()).expect("at most 15"), 0),
         Frame::Fd(f) => (fd_dlc(f.len()), frame_flag::FD | if f.brs() { frame_flag::BRS } else { 0 } | if f.esi() { frame_flag::ESI } else { 0 }),
     };
     HostFrame {
@@ -783,8 +780,8 @@ impl AsyncReceive for Receiver {
     type Error = Error;
     type Timestamp = Timestamp;
 
-    /// The next classic frame; FD and remote frames and error frames are
-    /// skipped.
+    /// The next classic frame, data or remote; FD frames and error frames
+    /// are skipped.
     async fn receive(&mut self) -> Result<Timestamped<CanFrame, Timestamp>, Error> {
         loop {
             if let Event::Received(received) = self.next_event().await? {
@@ -801,8 +798,8 @@ impl AsyncReceiveFd for Receiver {
     type Error = Error;
     type Timestamp = Timestamp;
 
-    /// The next classic or FD frame; remote frames and error frames are
-    /// skipped.
+    /// The next classic or FD frame, remote frames among them; error frames
+    /// are skipped.
     async fn receive_fd(&mut self) -> Result<Timestamped<Frame, Timestamp>, Error> {
         loop {
             if let Event::Received(received) = self.next_event().await? {
@@ -858,6 +855,9 @@ mod tests {
         let frames = [
             Frame::Can(CanFrame::new(CanId::new_standard(0x123).unwrap(), &[1, 2, 3]).unwrap()),
             Frame::Can(CanFrame::new(CanId::new_extended(0x18EE_FF01).unwrap(), &[0; 8]).unwrap()),
+            Frame::Can(CanFrame::new_with_dlc(CanId::new_standard(0x0F0).unwrap(), &[4; 8], 12).unwrap()),
+            Frame::Can(CanFrame::new_remote(CanId::new_standard(0x10).unwrap(), 4).unwrap()),
+            Frame::Can(CanFrame::new_remote(CanId::new_extended(0x18EA_FF01).unwrap(), 15).unwrap()),
             Frame::Fd(CanFdFrame::new(CanId::new_extended(0x1234).unwrap(), &[7; 12], true, false).unwrap()),
             Frame::Fd(CanFdFrame::new(CanId::new_standard(0x7FF).unwrap(), &[9; 64], false, true).unwrap()),
         ];
@@ -869,6 +869,14 @@ mod tests {
             }
         }
         assert_eq!(fd_dlc(48), 14);
+    }
+
+    #[test]
+    fn classic_dlcs_as_on_the_wire() {
+        let remote = to_host(&Frame::Can(CanFrame::new_remote(CanId::new_extended(0x1234).unwrap(), 6).unwrap()), 0, 0);
+        assert_eq!((remote.can_id, remote.can_dlc), (0x1234 | can_id::EFF | can_id::RTR, 6));
+        let long = to_host(&Frame::Can(CanFrame::new_with_dlc(CanId::new_standard(1).unwrap(), &[1; 8], 15).unwrap()), 0, 0);
+        assert_eq!((long.can_id, long.can_dlc), (1, 15));
     }
 
     #[test]
@@ -997,7 +1005,10 @@ mod tests {
         host.can_id |= can_id::RTR;
         host.can_dlc = 4;
         host.flags = frame_flag::OVERFLOW;
-        assert!(matches!(handle(&host, stamp(), &shared), Some(Event::Remote { dlc: 4, .. })));
+        match handle(&host, stamp(), &shared) {
+            Some(Event::Received(received)) => assert_eq!(received.into_frame(), Frame::Can(CanFrame::new_remote(CanId::new_standard(0x10).unwrap(), 4).unwrap())),
+            other => panic!("{other:?}"),
+        }
         assert_eq!(shared.overflows.load(Ordering::Relaxed), 1);
     }
 

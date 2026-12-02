@@ -84,9 +84,9 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "can-hal-rs"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbaa6e5d509f4c3ab46b3c3283265a5ae5218af469d118349f8de771e3f6c39f"
+checksum = "288484566b4fcc87e67fc23e8133d804cd501aeece203838339920363f0b6fa1"
 
 [[package]]
 name = "can_usb_gs"
