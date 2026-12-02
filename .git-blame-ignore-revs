@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026-2026. Aeolionics, LLC
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Commits that only reformat, left out of `git blame`. GitHub reads this file itself; locally, run
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# Format with cargo fmt (#18)
+47c1049b18a6f38e68565918d9fc1981d9defe25
