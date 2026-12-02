@@ -2,7 +2,7 @@
 //
 //  SPDX-License-Identifier: Apache-2.0
 
-use can_usb_kvaser::{list_devices, KvaserLeaf};
+use can_usb_kvaser::{KvaserLeaf, list_devices};
 
 #[tokio::main]
 async fn main() {
