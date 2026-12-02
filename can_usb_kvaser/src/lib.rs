@@ -587,7 +587,16 @@ mod tests {
     use super::*;
 
     fn log_message(flags: u8, extended: bool, id: u32, dlc: u8) -> KvaserMessage {
-        KvaserMessage::LogMessage { channel: 0, flags, timestamp: 42, dlc, time_offset: 0, id, extended, data: vec![1, 2, 3, 4, 5, 6, 7, 8] }
+        KvaserMessage::LogMessage {
+            channel: 0,
+            flags,
+            timestamp: 42,
+            dlc,
+            time_offset: 0,
+            id,
+            extended,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        }
     }
 
     #[test]
@@ -648,7 +657,14 @@ mod tests {
     }
 
     fn chip_state(bus_status: u8) -> Result<KvaserMessage, std::io::Error> {
-        Ok(KvaserMessage::ChipState { transaction: 0, channel: 0, timestamp: 0, tx_errors: 0, rx_errors: 0, bus_status })
+        Ok(KvaserMessage::ChipState {
+            transaction: 0,
+            channel: 0,
+            timestamp: 0,
+            tx_errors: 0,
+            rx_errors: 0,
+            bus_status,
+        })
     }
 
     fn error_event(tx_errors: u8, rx_errors: u8, bus_status: u8) -> Result<KvaserMessage, std::io::Error> {
@@ -791,7 +807,10 @@ mod tests {
 
     #[test]
     fn test_allocate_skips_outstanding() {
-        let mut outstanding = Outstanding { transactions: HashSet::from([1, 2]), next: 255 };
+        let mut outstanding = Outstanding {
+            transactions: HashSet::from([1, 2]),
+            next: 255,
+        };
         assert_eq!(outstanding.allocate(), 255);
         assert_eq!(outstanding.allocate(), 0);
         assert_eq!(outstanding.allocate(), 3);

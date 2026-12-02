@@ -408,7 +408,9 @@ mod tests {
     #[test]
     fn test_receive_standard() {
         let bytes = [0x0C, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x04, 0x23, 0x00, 0x00, 0x00, 0x03, 0x01, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00];
-        let Ok(KvaserMessage::ReceiveStandard(msg)) = KvaserMessage::try_from(&bytes[..]) else { panic!("expected ReceiveStandard") };
+        let Ok(KvaserMessage::ReceiveStandard(msg)) = KvaserMessage::try_from(&bytes[..]) else {
+            panic!("expected ReceiveStandard")
+        };
         assert_eq!(msg.standard_id(), 0x123);
         assert_eq!(msg.data(), &[1, 2, 3]);
         assert_eq!(msg.timestamp(), 0x060504030201);
@@ -416,8 +418,11 @@ mod tests {
 
     #[test]
     fn test_receive_extended() {
-        let bytes = [0x0E, 0x00, flags::REMOTE_FRAME, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x8D, 0x05, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
-        let Ok(KvaserMessage::ReceiveExtended(msg)) = KvaserMessage::try_from(&bytes[..]) else { panic!("expected ReceiveExtended") };
+        let remote = flags::REMOTE_FRAME;
+        let bytes = [0x0E, 0x00, remote, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x8D, 0x05, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let Ok(KvaserMessage::ReceiveExtended(msg)) = KvaserMessage::try_from(&bytes[..]) else {
+            panic!("expected ReceiveExtended")
+        };
         assert_eq!(msg.extended_id(), 0x12345);
         assert_eq!(msg.flags(), flags::REMOTE_FRAME);
         assert_eq!(msg.dlc(), 8);
