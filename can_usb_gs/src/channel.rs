@@ -703,9 +703,12 @@ fn handle(host: &HostFrame, timestamp: Timestamp, shared: &Shared) -> Option<Eve
 fn update_bus(class: u32, data: [u8; 8], shared: &Shared) {
     let mut bus = shared.bus.lock().unwrap_or_else(PoisonError::into_inner);
     if class & can_err::CRTL != 0 {
+        // The warning level is error active to can-hal: a frame with only
+        // its flags, coming down from error passive, is a return to it.
+        let active = can_err::crtl::ACTIVE | can_err::crtl::RX_WARNING | can_err::crtl::TX_WARNING;
         if data[1] & (can_err::crtl::RX_PASSIVE | can_err::crtl::TX_PASSIVE) != 0 {
             bus.0 = BusState::ErrorPassive;
-        } else if data[1] & can_err::crtl::ACTIVE != 0 {
+        } else if data[1] & active != 0 {
             bus.0 = BusState::ErrorActive;
         }
     }
@@ -847,6 +850,20 @@ mod tests {
 
     fn stamp() -> Timestamp {
         Timestamp { device_micros: None, received: Instant::now() }
+    }
+
+    #[test]
+    fn down_from_passive_to_the_warning_level_is_active() {
+        let shared = shared();
+        update_bus(can_err::CRTL | can_err::CNT, [0, can_err::crtl::RX_PASSIVE, 0, 0, 0, 0, 0, 128], &shared);
+        assert_eq!(shared.bus().0, BusState::ErrorPassive);
+        update_bus(can_err::CRTL | can_err::CNT, [0, can_err::crtl::RX_WARNING, 0, 0, 0, 0, 0, 120], &shared);
+        assert_eq!(shared.bus().0, BusState::ErrorActive);
+        // candleLight sets both counters' flags together.
+        update_bus(can_err::CRTL, [0, can_err::crtl::RX_PASSIVE | can_err::crtl::TX_PASSIVE, 0, 0, 0, 0, 0, 0], &shared);
+        assert_eq!(shared.bus().0, BusState::ErrorPassive);
+        update_bus(can_err::CRTL, [0, can_err::crtl::RX_WARNING | can_err::crtl::TX_WARNING, 0, 0, 0, 0, 0, 0], &shared);
+        assert_eq!(shared.bus().0, BusState::ErrorActive);
     }
 
     #[test]
