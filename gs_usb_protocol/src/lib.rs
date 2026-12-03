@@ -60,16 +60,21 @@ pub enum Request {
     GetTermination,
     /// IN, a [`DeviceState`]: the bus state and error counters.
     GetState,
-    /// OUT, a `u32`: the `echo_id` of a frame to withdraw if its
-    /// transmission hasn't started. An extension of ferrocan's, part of
+    /// OUT, an [`AbortRequest`]: a frame to withdraw if its transmission
+    /// hasn't started, by its `echo_id` and how many frames the host sent
+    /// with that `echo_id` before it. An extension of ferrocan's, part of
     /// [`feature::TX_CONFIRMATION`]: a device offering that accepts it, and
     /// the frame's echo then says what happened (sent, or
     /// [`frame_flag::TX_FAILED`] with [`tx_failed::ABORTED`]); one that
-    /// can't withdraw frames lets it run its course. An `echo_id` not
-    /// pending is ignored, so the host must not give the `echo_id` to
-    /// another frame until the request has completed, even if the frame's
-    /// echo comes first. Its number, 160, keeps clear of candleLight's and
-    /// others' requests (0 to 32 so far) and of the top of the range.
+    /// can't withdraw frames lets it run its course. The frame may not have
+    /// reached the device yet: USB holds back what the host sends while the
+    /// device is busy. The count tells that frame from the last one the
+    /// device read with the same `echo_id`, which may have been echoed
+    /// already, the request crossing the echo; the host must not give the
+    /// `echo_id` to another frame until the request has completed, even if
+    /// the frame's echo comes first. Its number, 160, keeps clear of
+    /// candleLight's and others' requests (0 to 32 so far) and of the top
+    /// of the range.
     Abort = 160,
 }
 
@@ -323,6 +328,42 @@ impl DeviceMode {
     /// Its 8 bytes, written into `out` (at least 8 long).
     pub fn encode<'a>(&self, out: &'a mut [u8]) -> &'a [u8] {
         put_u32s([self.mode, self.flags], out)
+    }
+}
+
+/// [`Request::Abort`]: which frame to withdraw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbortRequest {
+    /// The frame's `echo_id`.
+    pub echo_id: u32,
+    /// How many frames the host sent with this `echo_id` since it started
+    /// the channel, before this one (wrapping): those the device has read,
+    /// if it has read this one too, are one more. `None` when the request
+    /// has only the `echo_id`, as it had before the count: the device
+    /// then withdraws the frame only if it is pending.
+    pub count: Option<u32>,
+}
+
+impl AbortRequest {
+    /// From the request's data: 8 bytes, or 4 without the count.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Short`] for fewer than 4 bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            echo_id: u32_at(bytes, 0)?,
+            count: u32_at(bytes, 1).ok(),
+        })
+    }
+
+    /// Its 8 bytes, or 4 without the count, written into `out` (at least
+    /// that long).
+    pub fn encode<'a>(&self, out: &'a mut [u8]) -> &'a [u8] {
+        match self.count {
+            Some(count) => put_u32s([self.echo_id, count], out),
+            None => put_u32s([self.echo_id], out),
+        }
     }
 }
 
@@ -846,6 +887,12 @@ mod tests {
     #[test]
     fn host_side_round_trips() {
         let mut buf = [0; 72];
+        let abort = AbortRequest { echo_id: 7, count: Some(3) };
+        assert_eq!(AbortRequest::decode(abort.encode(&mut buf)), Ok(abort));
+        let first = AbortRequest { echo_id: 7, count: None };
+        assert_eq!(first.encode(&mut buf).len(), 4);
+        assert_eq!(AbortRequest::decode(first.encode(&mut buf)), Ok(first));
+        assert_eq!(AbortRequest::decode(&[7, 0]), Err(DecodeError::Short));
         let mode = DeviceMode {
             mode: mode::START,
             flags: feature::FD | feature::HW_TIMESTAMP,
