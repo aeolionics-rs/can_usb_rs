@@ -9,13 +9,13 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use can_hal::async_channel::{AsyncReceive, AsyncReceiveFd, AsyncTransmit, AsyncTransmitFd};
 use can_hal::{BusState, BusStatus, CanFdFrame, CanFrame, CanId, ErrorCounters, Frame, SamplePoint, Timestamped};
-use gs_usb_protocol::{ECHO_ID_RX, FD_TS_LEN, HostFrame, Request, can_err, can_id, encode_u32, fd_len, feature, frame_flag, tx_failed};
+use gs_usb_protocol::{AbortRequest, ECHO_ID_RX, FD_TS_LEN, HostFrame, Request, can_err, can_id, fd_len, feature, frame_flag, tx_failed};
 use nusb::transfer::{Buffer, Bulk, In, Out, TransferError};
 use nusb::{Endpoint, Interface, MaybeFuture};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -222,6 +222,9 @@ struct Slot {
     _permit: OwnedSemaphorePermit,
     /// Which frame: one sent after it may take the slot once it is free.
     seq: u64,
+    /// How many frames went to the device with this slot's `echo_id`
+    /// before it, for its abort ([`AbortRequest::count`]).
+    count: u32,
     /// Taken by its echo.
     done: Option<oneshot::Sender<Result<Timestamp, TxFailure>>>,
     aborting: bool,
@@ -232,6 +235,7 @@ impl Slot {
         Self {
             _permit: permit,
             seq,
+            count: 0,
             done: Some(done),
             aborting: false,
         }
@@ -272,6 +276,9 @@ struct Shared {
     overflows: AtomicU64,
     /// The frames sent so far, to tell one slot's frames apart.
     sent: AtomicU64,
+    /// Per slot, the frames that went to the device with its `echo_id`,
+    /// changed with `slots` locked.
+    sent_by_slot: [AtomicU32; ECHO_SLOTS],
     /// Whether the channel was started with transmit confirmation, so that
     /// echoes say when a frame wasn't sent.
     tx_confirmation: bool,
@@ -286,6 +293,7 @@ impl Shared {
             dropped: AtomicU64::new(0),
             overflows: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            sent_by_slot: std::array::from_fn(|_| AtomicU32::new(0)),
             tx_confirmation,
         }
     }
@@ -417,7 +425,9 @@ impl Transmitter {
                 return Err(Error::Stopped);
             }
             let index = slots.iter().position(Option::is_none).ok_or(Error::Stopped)?;
-            slots[index] = Some(Slot::new(permit, seq, done));
+            let mut slot = Slot::new(permit, seq, done);
+            slot.count = self.shared.sent_by_slot[index].fetch_add(1, Ordering::Relaxed);
+            slots[index] = Some(slot);
             index
         };
         let mut buf = [0; FD_TS_LEN];
@@ -435,6 +445,7 @@ impl Transmitter {
                 let mut slots = self.shared.slots.lock().unwrap_or_else(PoisonError::into_inner);
                 if slots[index].as_ref().is_some_and(|slot| slot.seq == sent) {
                     slots[index] = None;
+                    self.shared.sent_by_slot[index].fetch_sub(1, Ordering::Relaxed);
                 }
                 if ours {
                     return Err(Error::Transfer(e));
@@ -468,22 +479,29 @@ impl Transmitter {
             return Err(Error::Unsupported(feature::TX_CONFIRMATION));
         }
         let index = confirmation.echo_id as usize;
-        {
+        let count = {
             let mut slots = self.shared.slots.lock().unwrap_or_else(PoisonError::into_inner);
             match slots.get_mut(index) {
-                Some(Some(slot)) if slot.seq == confirmation.seq && slot.done.is_some() => slot.aborting = true,
+                Some(Some(slot)) if slot.seq == confirmation.seq && slot.done.is_some() => {
+                    slot.aborting = true;
+                    slot.count
+                }
                 _ => return Ok(()),
             }
-        }
+        };
         // Lets the slot go however this ends, dropped while waiting included.
         let _release = Aborting {
             shared: &self.shared,
             index,
             seq: confirmation.seq,
         };
-        let mut buf = [0; 4];
+        let mut buf = [0; 8];
         let guard = &self.guard;
-        let request = crate::control_out_request(Request::Abort, self.channel.into(), guard.index, encode_u32(confirmation.echo_id, &mut buf));
+        let abort = AbortRequest {
+            echo_id: confirmation.echo_id,
+            count: Some(count),
+        };
+        let request = crate::control_out_request(Request::Abort, self.channel.into(), guard.index, abort.encode(&mut buf));
         Ok(guard.interface.control_out(request, crate::CONTROL_TIMEOUT).await?)
     }
 }
