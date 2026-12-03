@@ -85,8 +85,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "can-hal-rs"
 version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "288484566b4fcc87e67fc23e8133d804cd501aeece203838339920363f0b6fa1"
+source = "git+https://github.com/aeolionics-rs/can-hal-rs?branch=aeolionics#6c4b16fa140f913c2376e32af99450b2e0b24571"
 
 [[package]]
 name = "can_usb_gs"

@@ -2,13 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# The check on every push to main and every pull request.
+# The check on every push to main or aeolionics-can-hal (the development branch on our can-hal-rs fork) and every pull request.
 name: CI
 
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, aeolionics-can-hal]
 
 permissions:
   contents: read
