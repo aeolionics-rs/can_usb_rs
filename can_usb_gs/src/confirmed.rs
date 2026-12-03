@@ -18,7 +18,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use can_hal::{Abort, AbortError, BusState, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Frame, Outcome, ReceiveEvents, Timestamped, TransmitId, TryTransmitError};
-use gs_usb_protocol::{FD_TS_LEN, Request, encode_u32, feature};
+use gs_usb_protocol::{AbortRequest, FD_TS_LEN, Request, feature};
 use nusb::transfer::{Buffer, Bulk, In, Out};
 use nusb::{Endpoint, Interface, MaybeFuture};
 use tokio::sync::TryAcquireError;
@@ -175,7 +175,12 @@ impl ConfirmedChannel {
                 warn!("gs_usb: frame {index} not sent to the device: {e}");
                 let failed = {
                     let mut slots = self.shared.slots.lock().unwrap_or_else(PoisonError::into_inner);
-                    slots.get_mut(index).and_then(|entry| entry.take_if(|slot| slot.seq == seq)).and_then(|slot| match slot.done {
+                    let slot = slots.get_mut(index).and_then(|entry| entry.take_if(|slot| slot.seq == seq));
+                    if slot.is_some() {
+                        // It never reached the device.
+                        self.shared.sent_by_slot[index].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    slot.and_then(|slot| match slot.done {
                         Some(Done::Confirmed(id)) => Some(id),
                         _ => None,
                     })
@@ -270,7 +275,9 @@ impl ConfirmedChannel {
                 return Err(TryTransmitError::Backend(Error::Stopped));
             }
             let index = slots.iter().position(Option::is_none).ok_or(TryTransmitError::Backend(Error::Stopped))?;
-            slots[index] = Some(Slot::new(permit, seq, Done::Confirmed(id)));
+            let mut slot = Slot::new(permit, seq, Done::Confirmed(id));
+            slot.count = self.shared.sent_by_slot[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            slots[index] = Some(slot);
             index
         };
         let mut buf = [0; FD_TS_LEN];
@@ -291,15 +298,15 @@ impl ConfirmedChannel {
             slots.iter_mut().enumerate().find_map(|(index, entry)| {
                 let slot = entry.as_mut().filter(|slot| matches!(slot.done, Some(Done::Confirmed(mine)) if mine == id))?;
                 slot.aborting = true;
-                Some((index, slot.seq))
+                Some((index, slot.seq, slot.count))
             })
         };
         // Already reported, or unknown.
-        let Some((index, seq)) = found else { return Ok(()) };
-        let mut buf = [0; 4];
+        let Some((index, seq, count)) = found else { return Ok(()) };
+        let mut buf = [0; 8];
         #[expect(clippy::cast_possible_truncation, reason = "fewer than ECHO_SLOTS (10)")]
-        let echo_id = index as u32;
-        let request = crate::control_out_request(Request::Abort, self.channel.into(), self.guard.index, encode_u32(echo_id, &mut buf));
+        let abort = AbortRequest { echo_id: index as u32, count: Some(count) };
+        let request = crate::control_out_request(Request::Abort, self.channel.into(), self.guard.index, abort.encode(&mut buf));
         let result = self.guard.interface.control_out(request, crate::CONTROL_TIMEOUT).wait();
         let mut slots = self.shared.slots.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = slots.get_mut(index)
