@@ -9,13 +9,13 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use can_hal::async_channel::{AsyncReceive, AsyncReceiveFd, AsyncTransmit, AsyncTransmitFd};
 use can_hal::{BusErrorKind, BusState, BusStatus, CanFdFrame, CanFrame, CanId, ErrorCounters, Frame, SamplePoint, Timestamped, TransmitId};
-use gs_usb_protocol::{ECHO_ID_RX, FD_TS_LEN, HostFrame, Request, can_err, can_id, encode_u32, fd_len, feature, frame_flag, tx_failed};
+use gs_usb_protocol::{AbortRequest, ECHO_ID_RX, FD_TS_LEN, HostFrame, Request, can_err, can_id, fd_len, feature, frame_flag, tx_failed};
 use nusb::transfer::{Buffer, Bulk, In, Out, TransferError};
 use nusb::{Endpoint, Interface, MaybeFuture};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -228,6 +228,9 @@ pub(crate) struct Slot {
     _permit: OwnedSemaphorePermit,
     /// Which frame: one sent after it may take the slot once it is free.
     pub(crate) seq: u64,
+    /// How many frames went to the device with this slot's `echo_id`
+    /// before it, for its abort ([`AbortRequest::count`]).
+    pub(crate) count: u32,
     /// Taken by its echo.
     pub(crate) done: Option<Done>,
     pub(crate) aborting: bool,
@@ -247,6 +250,7 @@ impl Slot {
         Self {
             _permit: permit,
             seq,
+            count: 0,
             done: Some(done),
             aborting: false,
         }
@@ -287,6 +291,9 @@ pub(crate) struct Shared {
     overflows: AtomicU64,
     /// The frames sent so far, to tell one slot's frames apart.
     pub(crate) sent: AtomicU64,
+    /// Per slot, the frames that went to the device with its `echo_id`,
+    /// changed with `slots` locked.
+    pub(crate) sent_by_slot: [AtomicU32; ECHO_SLOTS],
     /// Whether the channel was started with transmit confirmation, so that
     /// echoes say when a frame wasn't sent.
     pub(crate) tx_confirmation: bool,
@@ -307,6 +314,7 @@ impl Shared {
             dropped: AtomicU64::new(0),
             overflows: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            sent_by_slot: std::array::from_fn(|_| AtomicU32::new(0)),
             tx_confirmation,
             warning: AtomicBool::new(false),
             lost: Mutex::new(Vec::new()),
@@ -440,7 +448,9 @@ impl Transmitter {
                 return Err(Error::Stopped);
             }
             let index = slots.iter().position(Option::is_none).ok_or(Error::Stopped)?;
-            slots[index] = Some(Slot::new(permit, seq, Done::Future(done)));
+            let mut slot = Slot::new(permit, seq, Done::Future(done));
+            slot.count = self.shared.sent_by_slot[index].fetch_add(1, Ordering::Relaxed);
+            slots[index] = Some(slot);
             index
         };
         let mut buf = [0; FD_TS_LEN];
@@ -458,6 +468,7 @@ impl Transmitter {
                 let mut slots = self.shared.slots.lock().unwrap_or_else(PoisonError::into_inner);
                 if slots[index].as_ref().is_some_and(|slot| slot.seq == sent) {
                     slots[index] = None;
+                    self.shared.sent_by_slot[index].fetch_sub(1, Ordering::Relaxed);
                 }
                 if ours {
                     return Err(Error::Transfer(e));
@@ -491,22 +502,29 @@ impl Transmitter {
             return Err(Error::Unsupported(feature::TX_CONFIRMATION));
         }
         let index = confirmation.echo_id as usize;
-        {
+        let count = {
             let mut slots = self.shared.slots.lock().unwrap_or_else(PoisonError::into_inner);
             match slots.get_mut(index) {
-                Some(Some(slot)) if slot.seq == confirmation.seq && slot.done.is_some() => slot.aborting = true,
+                Some(Some(slot)) if slot.seq == confirmation.seq && slot.done.is_some() => {
+                    slot.aborting = true;
+                    slot.count
+                }
                 _ => return Ok(()),
             }
-        }
+        };
         // Lets the slot go however this ends, dropped while waiting included.
         let _release = Aborting {
             shared: &self.shared,
             index,
             seq: confirmation.seq,
         };
-        let mut buf = [0; 4];
+        let mut buf = [0; 8];
         let guard = &self.guard;
-        let request = crate::control_out_request(Request::Abort, self.channel.into(), guard.index, encode_u32(confirmation.echo_id, &mut buf));
+        let abort = AbortRequest {
+            echo_id: confirmation.echo_id,
+            count: Some(count),
+        };
+        let request = crate::control_out_request(Request::Abort, self.channel.into(), guard.index, abort.encode(&mut buf));
         Ok(guard.interface.control_out(request, crate::CONTROL_TIMEOUT).await?)
     }
 }
@@ -997,16 +1015,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn down_from_passive_to_the_warning_level_is_active() {
-        let shared = Shared::new(true);
-        update_bus(can_err::CRTL | can_err::CNT, [0, can_err::crtl::RX_PASSIVE, 0, 0, 0, 0, 0, 128], &shared);
-        assert_eq!(shared.bus().0, BusState::ErrorPassive);
-        update_bus(can_err::CRTL | can_err::CNT, [0, can_err::crtl::RX_WARNING, 0, 0, 0, 0, 0, 120], &shared);
-        assert_eq!(shared.bus().0, BusState::ErrorActive);
-        assert!(at_warning(can_err::CRTL, [0, can_err::crtl::RX_WARNING, 0, 0, 0, 0, 0, 0], true));
-    }
-
-    #[test]
     fn the_warning_level_from_error_frames() {
         let crtl = |flags: u8| (can_err::CRTL, [0, flags, 0, 0, 0, 0, 0, 0]);
         let (class, data) = crtl(can_err::crtl::TX_WARNING);
@@ -1044,6 +1052,21 @@ mod tests {
 
     fn stamp() -> Timestamp {
         Timestamp { device_micros: None, received: Instant::now() }
+    }
+
+    #[test]
+    fn down_from_passive_to_the_warning_level_is_active() {
+        let shared = shared();
+        update_bus(can_err::CRTL | can_err::CNT, [0, can_err::crtl::RX_PASSIVE, 0, 0, 0, 0, 0, 128], &shared);
+        assert_eq!(shared.bus().0, BusState::ErrorPassive);
+        update_bus(can_err::CRTL | can_err::CNT, [0, can_err::crtl::RX_WARNING, 0, 0, 0, 0, 0, 120], &shared);
+        assert_eq!(shared.bus().0, BusState::ErrorActive);
+        assert!(at_warning(can_err::CRTL, [0, can_err::crtl::RX_WARNING, 0, 0, 0, 0, 0, 0], true));
+        // candleLight sets both counters' flags together.
+        update_bus(can_err::CRTL, [0, can_err::crtl::RX_PASSIVE | can_err::crtl::TX_PASSIVE, 0, 0, 0, 0, 0, 0], &shared);
+        assert_eq!(shared.bus().0, BusState::ErrorPassive);
+        update_bus(can_err::CRTL, [0, can_err::crtl::RX_WARNING | can_err::crtl::TX_WARNING, 0, 0, 0, 0, 0, 0], &shared);
+        assert_eq!(shared.bus().0, BusState::ErrorActive);
     }
 
     #[test]
