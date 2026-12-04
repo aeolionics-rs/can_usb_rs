@@ -9,7 +9,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::Error;
+use crate::confirmed::{KEEP_FOR_REPORTS, KEEP_FOR_STATE};
 
 /// How many frames may be sent and not yet echoed, as Linux's `gs_usb`
 /// allows.
@@ -303,6 +304,9 @@ pub(crate) struct Shared {
     /// A confirmed channel's transmissions whose reports the reader couldn't
     /// queue: the channel reports them [`Failure::Unconfirmed`](can_hal::Failure::Unconfirmed).
     pub(crate) lost: Mutex<Vec<TransmitId>>,
+    /// The events a confirmed channel's reader has queued and the channel
+    /// hasn't taken: never fewer than wait in the queue.
+    pub(crate) queued: AtomicUsize,
 }
 
 impl Shared {
@@ -318,6 +322,7 @@ impl Shared {
             tx_confirmation,
             warning: AtomicBool::new(false),
             lost: Mutex::new(Vec::new()),
+            queued: AtomicUsize::new(0),
         }
     }
 
@@ -673,9 +678,10 @@ impl Sink {
                             id,
                             outcome: crate::confirmed::outcome(outcome),
                         };
-                        // A report must not go missing: the channel makes it
+                        // A report must not go missing: room is kept for it,
+                        // and if there were none the channel would make it
                         // unconfirmed instead.
-                        if events.try_send(event).is_err() {
+                        if !crate::confirmed::enqueue(events, shared, event, 0) {
                             shared.lost.lock().unwrap_or_else(PoisonError::into_inner).push(id);
                             shared.dropped.fetch_add(1, Ordering::Relaxed);
                         }
@@ -702,7 +708,16 @@ impl Sink {
                     Some(false) => (None, Some(can_hal::Event::ErrorWarning(false))),
                     None => (None, None),
                 };
-                [event, bus_error, rising, changed, falling].into_iter().flatten().all(|event| events.try_send(event).is_ok())
+                // Changes of state leave room for the reports, and frames and
+                // bus errors for the changes too: a reader that falls behind
+                // loses frames first, and never a report.
+                let mut sent = true;
+                for (event, keep) in [(event, KEEP_FOR_STATE), (bus_error, KEEP_FOR_STATE), (rising, KEEP_FOR_REPORTS), (changed, KEEP_FOR_REPORTS), (falling, KEEP_FOR_REPORTS)] {
+                    if let Some(event) = event {
+                        sent &= crate::confirmed::enqueue(events, shared, event, keep);
+                    }
+                }
+                sent
             }
         };
         if !sent {

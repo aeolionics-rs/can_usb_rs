@@ -13,7 +13,8 @@
 
 use core::time::Duration;
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver as EventQueue, RecvTimeoutError, TryRecvError};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver as EventQueue, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
@@ -29,6 +30,29 @@ use crate::channel::{Done, ECHO_SLOTS, Guard, Settings, Shared, Sink, Slot, Time
 
 /// How many events wait to be read before more are dropped.
 const EVENT_QUEUE_LEN: usize = 1024;
+
+/// The places in the queue that changes of state leave free: one for each
+/// report that can be waiting, as a frame counts against the capacity
+/// until its report is taken.
+pub(crate) const KEEP_FOR_REPORTS: usize = ECHO_SLOTS;
+
+/// The places that received frames and bus errors leave free: those for
+/// the reports, and for the changes one error frame can make (of bus state
+/// and of the warning level).
+pub(crate) const KEEP_FOR_STATE: usize = KEEP_FOR_REPORTS + 2;
+
+/// Queues `event` for the channel if `keep` places would still be free
+/// after it.
+pub(crate) fn enqueue<E>(events: &SyncSender<E>, shared: &Shared, event: E, keep: usize) -> bool {
+    // Counted before it goes in, so that the count is never less than what
+    // waits: the channel may take it at once.
+    let queued = shared.queued.fetch_add(1, Ordering::AcqRel);
+    if queued + keep < EVENT_QUEUE_LEN && events.try_send(event).is_ok() {
+        return true;
+    }
+    shared.queued.fetch_sub(1, Ordering::AcqRel);
+    false
+}
 
 /// A started channel with can-hal's confirmed transmission: frames handed
 /// over with [`ConfirmedTransmit::try_transmit`] are reported, sent or not,
@@ -49,9 +73,13 @@ const EVENT_QUEUE_LEN: usize = 1024;
 ///
 /// Reports come in the order the frames were handed over, as can-hal
 /// requires: the device's echoes do, and a frame that never reached the
-/// device is reported after the frames before it. A report the reader
-/// couldn't queue, the queue being full, is made here as
-/// [`Failure::Unconfirmed`].
+/// device is reported after the frames before it.
+///
+/// A frame counts against the [`capacity`](ConfirmedTransmit::capacity)
+/// until its report is taken, as can-hal asks, so there is always room in
+/// the queue for the reports: a reader that falls behind loses received
+/// frames (counted as dropped) and never a report. Were one not queued
+/// all the same, it would be made here as [`Failure::Unconfirmed`].
 pub struct ConfirmedChannel {
     out: Endpoint<Bulk, Out>,
     channel: u8,
@@ -138,6 +166,12 @@ impl<T> InOrder<T> {
         self.waiting.push_back(id);
     }
 
+    /// How many transmissions handed over haven't had their report taken:
+    /// those waiting, and those whose report is `ready` and not yet read.
+    fn unreported<F>(&self, ready: &VecDeque<Event<F, T>>) -> usize {
+        self.waiting.len() + ready.iter().filter(|event| matches!(event, Event::Transmitted { .. })).count()
+    }
+
     /// Puts transmission `id`'s report in `ready`, and those held for it
     /// after it, if it is the oldest waiting; otherwise holds it.
     fn report<F>(&mut self, id: TransmitId, outcome: Outcome<T>, ready: &mut VecDeque<Event<F, T>>) {
@@ -222,6 +256,7 @@ impl ConfirmedChannel {
                 },
                 Wait::Forever => self.events.recv().map_err(|_| Error::Stopped)?,
             };
+            self.shared.queued.fetch_sub(1, Ordering::AcqRel);
             match event {
                 // In its place, or held for an earlier one's.
                 Event::Transmitted { id, outcome } => self.report(id, outcome),
@@ -260,6 +295,10 @@ impl ConfirmedChannel {
         }
         if matches!(frame, Frame::Fd(_)) && !self.fd {
             return Err(TryTransmitError::Backend(Error::NotFd));
+        }
+        // Until its report is taken, a frame counts against the capacity.
+        if self.order.unreported(&self.local) >= ECHO_SLOTS {
+            return Err(TryTransmitError::Full);
         }
         let permit = match self.shared.permits.clone().try_acquire_owned() {
             Ok(permit) => permit,
@@ -450,6 +489,38 @@ mod tests {
         order.handed(TransmitId(0));
         order.report(TransmitId(7), Outcome::Sent(1), &mut ready);
         assert_eq!(ids(&ready), [7]);
+    }
+
+    #[test]
+    fn a_report_counts_until_it_is_read() {
+        let mut order = InOrder::<u32>::default();
+        let mut ready = VecDeque::<Event<Frame, u32>>::new();
+        for id in 0..3 {
+            order.handed(TransmitId(id));
+        }
+        order.report(TransmitId(0), Outcome::Sent(10), &mut ready);
+        assert_eq!(order.unreported(&ready), 3);
+        ready.pop_front();
+        assert_eq!(order.unreported(&ready), 2);
+        // Other events don't count.
+        ready.push_back(Event::BusStateChanged(BusState::ErrorActive));
+        assert_eq!(order.unreported(&ready), 2);
+    }
+
+    #[test]
+    fn room_is_kept_for_changes_and_reports() {
+        let shared = Shared::new(true);
+        let (events, queue) = std::sync::mpsc::sync_channel(EVENT_QUEUE_LEN);
+        let fill = |keep| (0..=EVENT_QUEUE_LEN).take_while(|_| enqueue(&events, &shared, (), keep)).count();
+        assert_eq!(fill(KEEP_FOR_STATE), EVENT_QUEUE_LEN - KEEP_FOR_STATE);
+        assert_eq!(fill(KEEP_FOR_REPORTS), KEEP_FOR_STATE - KEEP_FOR_REPORTS);
+        assert_eq!(fill(0), KEEP_FOR_REPORTS);
+        assert_eq!(shared.queued.load(Ordering::Relaxed), EVENT_QUEUE_LEN);
+        // An event taken makes room again.
+        queue.recv().unwrap();
+        shared.queued.fetch_sub(1, Ordering::AcqRel);
+        assert!(!enqueue(&events, &shared, (), KEEP_FOR_STATE));
+        assert!(enqueue(&events, &shared, (), 0));
     }
 
     #[test]
