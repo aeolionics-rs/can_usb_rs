@@ -5,19 +5,22 @@
 //! Starts a `gs_usb` device with transmit confirmation for can-hal's
 //! confirmed transmission and sends frames through [`ConfirmedTransmit`],
 //! printing every [`Event`] in the order it comes: frames received, each
-//! transmission's outcome, changes of bus state. The can-hal traits are
-//! blocking, so this is a plain `main` with a tokio runtime alongside for
-//! the driver's reader.
+//! transmission's outcome, changes of bus state. Events are read with the
+//! blocking [`ReceiveEvents`], or with `--async` with [`AsyncReceiveEvents`]
+//! (each wait given up after 10 ms, which loses nothing as the wait is
+//! cancel-safe). A plain `main` with a tokio runtime alongside for the
+//! driver's reader.
 //!
 //! ```text
 //! cargo run --example confirmed -- [--serial <serial number>]
 //!     [--bitrate 250000] [--count 5] [--listen 1] [--abort-after <ms>]
-//!     [--bus-errors]
+//!     [--bus-errors] [--async]
 //! ```
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use can_hal::async_channel::AsyncReceiveEvents;
 use can_hal::{CanFrame, CanId, ConfirmedTransmit, Event, ReceiveEvents, SamplePoint, TransmitId, TryTransmitError};
 use can_usb_gs::{ConfirmedChannel, GsUsb, Settings, list_devices};
 use clap::Parser;
@@ -44,6 +47,9 @@ struct Options {
     /// Ask the device to report bus errors, as `Event::BusError`.
     #[arg(long)]
     bus_errors: bool,
+    /// Read events with `AsyncReceiveEvents` rather than `ReceiveEvents`.
+    #[arg(long = "async")]
+    wait_async: bool,
 }
 
 /// Opens the device with `serial`, or the first that opens, and starts its
@@ -113,7 +119,12 @@ fn main() -> Result<(), can_usb_gs::Error> {
                 break;
             }
         }
-        match ReceiveEvents::<CanFrame>::receive_event_timeout(&mut channel, Duration::from_millis(10))? {
+        let event = if options.wait_async {
+            runtime.block_on(async { tokio::time::timeout(Duration::from_millis(10), AsyncReceiveEvents::<CanFrame>::next_event(&mut channel)).await.ok().transpose() })?
+        } else {
+            ReceiveEvents::<CanFrame>::receive_event_timeout(&mut channel, Duration::from_millis(10))?
+        };
+        match event {
             Some(Event::Transmitted { id: tid, outcome }) => {
                 outstanding.remove(&tid);
                 println!("{tid:?}: {outcome:?}");

@@ -18,7 +18,7 @@ use can_hal::{BusErrorKind, BusState, BusStatus, CanFdFrame, CanFrame, CanId, Er
 use gs_usb_protocol::{AbortRequest, ECHO_ID_RX, FD_TS_LEN, HostFrame, Request, can_err, can_id, fd_len, feature, frame_flag, tx_failed};
 use nusb::transfer::{Buffer, Bulk, In, Out, TransferError};
 use nusb::{Endpoint, Interface, MaybeFuture};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
@@ -307,6 +307,9 @@ pub(crate) struct Shared {
     /// The events a confirmed channel's reader has queued and the channel
     /// hasn't taken: never fewer than wait in the queue.
     pub(crate) queued: AtomicUsize,
+    /// Signalled once something more is ready for a confirmed channel (an
+    /// event queued, a report lost), and once the reader has stopped.
+    pub(crate) arrived: Notify,
 }
 
 impl Shared {
@@ -323,6 +326,7 @@ impl Shared {
             warning: AtomicBool::new(false),
             lost: Mutex::new(Vec::new()),
             queued: AtomicUsize::new(0),
+            arrived: Notify::new(),
         }
     }
 
@@ -332,10 +336,13 @@ impl Shared {
 
     /// No more echoes will come: senders waiting for a slot, and frames
     /// waiting for their echo, get [`Error::Stopped`]. Closing before
-    /// clearing means a slot taken after the clear sees the close.
+    /// clearing means a slot taken after the clear sees the close. A
+    /// confirmed channel waiting for an event is woken, to find the queue
+    /// closed.
     fn stop(&self) {
         self.permits.close();
         self.slots.lock().unwrap_or_else(PoisonError::into_inner).iter_mut().for_each(|slot| *slot = None);
+        self.arrived.notify_one();
     }
 }
 
@@ -647,6 +654,8 @@ impl Clock {
 /// [`Receiver`] too.
 pub(crate) async fn read(bulk_in: Endpoint<Bulk, In>, sink: Sink, shared: Arc<Shared>, channel: u8, timestamped: bool) {
     read_frames(bulk_in, &sink, &shared, channel, timestamped).await;
+    // Closed before the wake, so that a woken channel finds it closed.
+    drop(sink);
     shared.stop();
 }
 
@@ -717,6 +726,7 @@ impl Sink {
                         sent &= crate::confirmed::enqueue(events, shared, event, keep);
                     }
                 }
+                shared.arrived.notify_one();
                 sent
             }
         };
