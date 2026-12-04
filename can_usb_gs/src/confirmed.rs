@@ -11,6 +11,9 @@
 //! of [`Event`]s, so each [`Event::Transmitted`] comes in its place among
 //! the frames received, as can-hal's confirmed channels promise.
 
+use core::future::{Future, poll_fn};
+use core::pin::pin;
+use core::task::Poll;
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -18,9 +21,10 @@ use std::sync::mpsc::{Receiver as EventQueue, RecvTimeoutError, SyncSender, TryR
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
+use can_hal::async_channel::AsyncReceiveEvents;
 use can_hal::{Abort, AbortError, BusState, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Frame, Outcome, ReceiveEvents, Timestamped, TransmitId, TryTransmitError};
 use gs_usb_protocol::{AbortRequest, FD_TS_LEN, Request, feature};
-use nusb::transfer::{Buffer, Bulk, In, Out};
+use nusb::transfer::{Buffer, Bulk, Completion, In, Out};
 use nusb::{Endpoint, Interface, MaybeFuture};
 use tokio::sync::TryAcquireError;
 use tracing::warn;
@@ -61,9 +65,10 @@ pub(crate) fn enqueue<E>(events: &SyncSender<E>, shared: &Shared, event: E, keep
 /// stops the channel.
 ///
 /// It implements the traits for [`Frame`] and, on a classic channel's
-/// terms, for [`CanFrame`] (FD frames received are then skipped). The
-/// traits are blocking; the channel needs a tokio runtime running, as the
-/// device is read by a task of its own.
+/// terms, for [`CanFrame`] (FD frames received are then skipped). Events
+/// can be waited for blocking, with [`ReceiveEvents`], or in a task, with
+/// [`AsyncReceiveEvents`]; either way the channel needs a tokio runtime
+/// running, as the device is read by a task of its own.
 ///
 /// The device's error frames come as [`Event::BusStateChanged`],
 /// [`Event::ErrorWarning`] and, if the channel was started with
@@ -204,29 +209,97 @@ impl ConfirmedChannel {
     fn reap(&mut self) {
         while self.out.pending() > 0 {
             let Some(completion) = self.out.wait_next_complete(Duration::ZERO) else { break };
-            let Some((index, seq)) = self.submitted.pop_front() else { continue };
-            if let Err(e) = completion.status {
-                warn!("gs_usb: frame {index} not sent to the device: {e}");
-                let failed = {
-                    let mut slots = self.shared.slots.lock().unwrap_or_else(PoisonError::into_inner);
-                    let slot = slots.get_mut(index).and_then(|entry| entry.take_if(|slot| slot.seq == seq));
-                    if slot.is_some() {
-                        // It never reached the device.
-                        self.shared.sent_by_slot[index].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    slot.and_then(|slot| match slot.done {
-                        Some(Done::Confirmed(id)) => Some(id),
-                        _ => None,
-                    })
-                };
-                if let Some(id) = failed {
-                    self.report(id, Outcome::Failed(Failure::GaveUp));
-                }
-            }
+            self.reaped(&completion);
         }
         let lost = core::mem::take(&mut *self.shared.lost.lock().unwrap_or_else(PoisonError::into_inner));
         for id in lost {
             self.report(id, Outcome::Failed(Failure::Unconfirmed));
+        }
+    }
+
+    /// Settles the oldest OUT transfer, which `completion` ended.
+    fn reaped(&mut self, completion: &Completion) {
+        let Some((index, seq)) = self.submitted.pop_front() else { return };
+        if let Err(e) = completion.status {
+            warn!("gs_usb: frame {index} not sent to the device: {e}");
+            let failed = {
+                let mut slots = self.shared.slots.lock().unwrap_or_else(PoisonError::into_inner);
+                let slot = slots.get_mut(index).and_then(|entry| entry.take_if(|slot| slot.seq == seq));
+                if slot.is_some() {
+                    // It never reached the device.
+                    self.shared.sent_by_slot[index].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                slot.and_then(|slot| match slot.done {
+                    Some(Done::Confirmed(id)) => Some(id),
+                    _ => None,
+                })
+            };
+            if let Some(id) = failed {
+                self.report(id, Outcome::Failed(Failure::GaveUp));
+            }
+        }
+    }
+
+    /// Takes in an event from the reader's queue: a report goes in its
+    /// place among the reports, or is held for an earlier one's; anything
+    /// else is returned.
+    fn take_in(&mut self, event: Event<Frame, Timestamp>) -> Option<Event<Frame, Timestamp>> {
+        self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+        match event {
+            Event::Transmitted { id, outcome } => {
+                self.report(id, outcome);
+                None
+            }
+            event => Some(event),
+        }
+    }
+
+    /// Whether an event is ready to take without waiting: in `local`, or
+    /// moved there from the reader's queue.
+    fn ready(&mut self) -> Result<bool, Error> {
+        self.reap();
+        while self.local.is_empty() {
+            match self.events.try_recv() {
+                Ok(event) => {
+                    if let Some(event) = self.take_in(event) {
+                        self.local.push_back(event);
+                    }
+                }
+                Err(TryRecvError::Empty) => return Ok(false),
+                Err(TryRecvError::Disconnected) => return Err(Error::Stopped),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Waits until an event is ready to take, as [`ready`](Self::ready)
+    /// says: woken by the reader, or by an OUT transfer ending (one that
+    /// failed is reported here). Cancel-safe: what was taken from the
+    /// queue waits in `local`, and a completion is settled as soon as it
+    /// is polled.
+    async fn wait(&mut self) -> Result<(), Error> {
+        let shared = self.shared.clone();
+        loop {
+            // Enabled before looking, so that an event queued after the look
+            // ends the wait.
+            let mut arrived = pin!(shared.arrived.notified());
+            arrived.as_mut().enable();
+            if self.ready()? {
+                return Ok(());
+            }
+            poll_fn(|cx| {
+                if arrived.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+                if self.out.pending() > 0
+                    && let Poll::Ready(completion) = self.out.poll_next_complete(cx)
+                {
+                    self.reaped(&completion);
+                    return Poll::Ready(());
+                }
+                Poll::Pending
+            })
+            .await;
         }
     }
 
@@ -256,11 +329,8 @@ impl ConfirmedChannel {
                 },
                 Wait::Forever => self.events.recv().map_err(|_| Error::Stopped)?,
             };
-            self.shared.queued.fetch_sub(1, Ordering::AcqRel);
-            match event {
-                // In its place, or held for an earlier one's.
-                Event::Transmitted { id, outcome } => self.report(id, outcome),
-                event => return Ok(Some(event)),
+            if let Some(event) = self.take_in(event) {
+                return Ok(Some(event));
             }
         }
     }
@@ -428,6 +498,20 @@ impl ReceiveEvents<CanFrame> for ConfirmedChannel {
 
     fn receive_event_timeout(&mut self, timeout: Duration) -> Result<Option<Event<CanFrame, Timestamp>>, Error> {
         self.next_classic(Wait::Until(Instant::now() + timeout))
+    }
+}
+
+impl AsyncReceiveEvents<Frame> for ConfirmedChannel {
+    fn wait_event(&mut self) -> impl Future<Output = Result<(), Error>> + Send {
+        self.wait()
+    }
+}
+
+/// A wait may end with only an FD frame ready, which the classic view
+/// skips: [`AsyncReceiveEvents::next_event`] then waits again.
+impl AsyncReceiveEvents<CanFrame> for ConfirmedChannel {
+    fn wait_event(&mut self) -> impl Future<Output = Result<(), Error>> + Send {
+        self.wait()
     }
 }
 
