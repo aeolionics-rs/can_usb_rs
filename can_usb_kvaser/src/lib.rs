@@ -50,9 +50,11 @@
 //! ```
 
 pub mod codec;
+mod confirmed;
 mod enumeration;
 pub mod message;
 
+pub use confirmed::ConfirmedChannel;
 pub use enumeration::{DeviceInfo, list_devices};
 use message::{CardInfo, KvaserMessage, TransmitMessage, bus_status, flags};
 
@@ -78,7 +80,7 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How often the device is asked for its chip state while it reports errors, or its last report was anything
 /// but error active with both counters at 0: it doesn't report a change of state on its own.
-const STATE_POLL: Duration = Duration::from_millis(250);
+pub(crate) const STATE_POLL: Duration = Duration::from_millis(250);
 
 /// Maximum number of received frames queued for the [`AsyncReceive`] channel.
 const RECEIVE_QUEUE_LEN: usize = 1024;
@@ -259,6 +261,15 @@ impl KvaserLeaf {
         (transmit, receive)
     }
 
+    /// Returns a channel with can-hal's confirmed transmission: see [`ConfirmedChannel`].
+    ///
+    /// # Panics
+    /// Panics if called outside a Tokio runtime.
+    #[must_use]
+    pub fn confirmed(self) -> ConfirmedChannel {
+        ConfirmedChannel::spawn(self.sink, self.stream, self.max_outstanding_tx)
+    }
+
     /// Return write and read USB endpoints for interacting with the device at a low level.
     ///
     /// Any data buffered by the codec (unsent writes or partially decoded reads) is discarded.
@@ -368,7 +379,7 @@ where
 
 /// The bus state and error counters as the device last reported them. The counters aren't given out (see
 /// [`KvaserLeaf::channels`]); a device that does report them is asked for its state until they are back at 0.
-struct Bus(Mutex<(BusState, ErrorCounters)>);
+pub(crate) struct Bus(Mutex<(BusState, ErrorCounters)>);
 
 impl Default for Bus {
     fn default() -> Self {
@@ -379,7 +390,7 @@ impl Default for Bus {
 impl Bus {
     /// Keep the state a chip state or CAN error event reports. The device sets its passive bit at the
     /// warning limit (96), so [`BusState::ErrorPassive`] can come with counters under 128.
-    fn update(&self, status: u8, counters: ErrorCounters) {
+    pub(crate) fn update(&self, status: u8, counters: ErrorCounters) {
         let state = if status & (bus_status::BUS_OFF | bus_status::BUS_RESET) != 0 {
             BusState::BusOff
         } else if status & bus_status::BUS_PASSIVE != 0 {
@@ -390,7 +401,7 @@ impl Bus {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (state, counters);
     }
 
-    fn get(&self) -> (BusState, ErrorCounters) {
+    pub(crate) fn get(&self) -> (BusState, ErrorCounters) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -430,13 +441,7 @@ impl<Si: Sink<KvaserMessage, Error = std::io::Error> + Unpin + Send> Transmitter
         self.permits.acquire().await.map_err(|_| Error::DeviceClosed)?.forget();
         let mut sink = self.sink.lock().await;
         let transaction = self.outstanding.lock().unwrap().allocate();
-        let msg_flags = if frame.is_remote_frame() { flags::REMOTE_FRAME } else { 0 };
-        let dlc = u8::try_from(frame.dlc()).expect("a classic DLC is at most 15");
-        let msg = match frame.id() {
-            CanId::Standard(id) => KvaserMessage::TransmitStandard(TransmitMessage::standard(0, transaction, id, frame.data(), msg_flags).with_dlc(dlc)),
-            CanId::Extended(id) => KvaserMessage::TransmitExtended(TransmitMessage::extended(0, transaction, id, frame.data(), msg_flags).with_dlc(dlc)),
-        };
-        sink.send(msg).await.inspect_err(|_| self.acknowledge(transaction)).map_err(Into::into)
+        sink.send(transmit_message(frame, transaction)).await.inspect_err(|_| self.acknowledge(transaction)).map_err(Into::into)
     }
 
     /// Ask the device for its chip state, which it answers with a [`KvaserMessage::ChipState`].
@@ -524,8 +529,18 @@ impl BusStatus for ReceiveChannel {
     }
 }
 
+/// The message that sends `frame`, to be acknowledged with `transaction`.
+pub(crate) fn transmit_message(frame: &CanFrame, transaction: u8) -> KvaserMessage {
+    let msg_flags = if frame.is_remote_frame() { flags::REMOTE_FRAME } else { 0 };
+    let dlc = u8::try_from(frame.dlc()).expect("a classic DLC is at most 15");
+    match frame.id() {
+        CanId::Standard(id) => KvaserMessage::TransmitStandard(TransmitMessage::standard(0, transaction, id, frame.data(), msg_flags).with_dlc(dlc)),
+        CanId::Extended(id) => KvaserMessage::TransmitExtended(TransmitMessage::extended(0, transaction, id, frame.data(), msg_flags).with_dlc(dlc)),
+    }
+}
+
 /// Whether a message is an error frame, which the device sends for each error it sees.
-fn is_error_frame(msg: &KvaserMessage) -> bool {
+pub(crate) fn is_error_frame(msg: &KvaserMessage) -> bool {
     let msg_flags = match msg {
         KvaserMessage::LogMessage { flags, .. } => *flags,
         KvaserMessage::ReceiveStandard(rx) | KvaserMessage::ReceiveExtended(rx) => rx.flags(),
@@ -537,7 +552,7 @@ fn is_error_frame(msg: &KvaserMessage) -> bool {
 /// Convert a received message to a CAN frame, data or remote, with its DLC as received.
 ///
 /// Returns `None` for other messages, and for error frames.
-fn received_frame(msg: &KvaserMessage) -> Option<Timestamped<CanFrame, u64>> {
+pub(crate) fn received_frame(msg: &KvaserMessage) -> Option<Timestamped<CanFrame, u64>> {
     let (msg_flags, timestamp, id, dlc, data) = match msg {
         KvaserMessage::LogMessage { flags, timestamp, extended, id, dlc, data, .. } => {
             let id = if *extended { CanId::Extended(*id) } else { CanId::Standard((*id & 0x7ff) as u16) };
