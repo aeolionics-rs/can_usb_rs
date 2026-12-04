@@ -2,7 +2,7 @@
 //
 //  SPDX-License-Identifier: Apache-2.0
 
-/// Example of send and receive using can_hal async_channel
+/// Example of send and receive using `can_hal`'s `async_channel`
 ///
 use can_hal::{AsyncReceive, AsyncTransmit, CanFrame, CanId};
 use can_usb_kvaser::KvaserLeaf;
