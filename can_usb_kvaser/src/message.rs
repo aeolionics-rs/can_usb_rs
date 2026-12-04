@@ -392,6 +392,14 @@ pub enum KvaserMessage {
         #[deku(read_all)]
         data: Vec<u8>,
     },
+    /// The device's answer to a [`FlushQueue`](Self::FlushQueue). On a Leaf Light v2 it comes
+    /// after the acknowledgements of the frames that went on the bus before the flush, and after
+    /// the answers to requests sent after the flush, so it marks when the flush took effect.
+    #[deku(id = "0x44")]
+    FlushQueueReply {
+        #[deku(read_all)]
+        data: Vec<u8>,
+    },
     #[deku(id = "0x33")]
     CanErrorEvent {
         transaction: u8,
