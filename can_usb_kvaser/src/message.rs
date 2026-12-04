@@ -58,18 +58,21 @@ pub struct CardInfo {
 
 impl CardInfo {
     /// Returns the EAN that identifies the product.
+    #[must_use]
     pub fn ean(&self) -> Ean {
         Ean(self.ean)
     }
 
     /// Returns the serial number of the individual device (as printed on the enclosure).
+    #[must_use]
     pub fn serial_number(&self) -> u32 {
         self.serial_number
     }
 
     /// Date/time the adapter was manufactured.
+    #[must_use]
     pub fn manufacture_date(&self) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(self.manufacture_date as u64)
+        SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(self.manufacture_date))
     }
 }
 
@@ -84,6 +87,13 @@ pub struct TransmitMessage {
 }
 
 impl TransmitMessage {
+    /// A standard (11-bit) frame with `data` for `channel`, acknowledged with `transaction`.
+    ///
+    /// # Panics
+    ///
+    /// If `data` is longer than 8 bytes.
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "each part of the id is masked to its field, and the length is at most 8")]
     pub fn standard(channel: u8, transaction: u8, id: u16, data: &[u8], flags: u8) -> Self {
         let len = data.len();
         assert!(len <= 8);
@@ -95,6 +105,14 @@ impl TransmitMessage {
         raw_data[6..6 + len].copy_from_slice(&data[0..len]);
         TransmitMessage { channel, transaction, raw_data, flags }
     }
+
+    /// An extended (29-bit) frame with `data` for `channel`, acknowledged with `transaction`.
+    ///
+    /// # Panics
+    ///
+    /// If `data` is longer than 8 bytes.
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "each part of the id is masked to its field, and the length is at most 8")]
     pub fn extended(channel: u8, transaction: u8, id: u32, data: &[u8], flags: u8) -> Self {
         let len = data.len();
         assert!(len <= 8);
@@ -112,6 +130,10 @@ impl TransmitMessage {
 
     /// Sets the DLC sent, which is the data's length otherwise: for a remote frame
     /// ([`flags::REMOTE_FRAME`]), the length it asks for, or 9 to 15 for 8 bytes of data.
+    ///
+    /// # Panics
+    ///
+    /// If `dlc` is over 15.
     #[must_use]
     pub fn with_dlc(mut self, dlc: u8) -> Self {
         assert!(dlc <= 15);
@@ -120,6 +142,7 @@ impl TransmitMessage {
     }
 
     /// Returns the transaction id, which is returned in the [`KvaserMessage::TransmitAcknowledge`].
+    #[must_use]
     pub fn transaction(&self) -> u8 {
         self.transaction
     }
@@ -137,37 +160,44 @@ pub struct ReceiveMessage {
 
 impl ReceiveMessage {
     /// Returns the channel the message was received on.
+    #[must_use]
     pub fn channel(&self) -> u8 {
         self.channel
     }
 
     /// Returns the message [`flags`].
+    #[must_use]
     pub fn flags(&self) -> u8 {
         self.flags
     }
 
     /// Returns the receive timestamp in adapter clock ticks.
+    #[must_use]
     pub fn timestamp(&self) -> u64 {
         self.timestamp
     }
 
     /// Returns the identifier of a standard (11-bit) message.
+    #[must_use]
     pub fn standard_id(&self) -> u16 {
-        (self.raw_data[0] as u16 & 0x1f) << 6 | (self.raw_data[1] as u16 & 0x3f)
+        (u16::from(self.raw_data[0]) & 0x1f) << 6 | (u16::from(self.raw_data[1]) & 0x3f)
     }
 
     /// Returns the identifier of an extended (29-bit) message.
+    #[must_use]
     pub fn extended_id(&self) -> u32 {
-        (self.raw_data[0] as u32 & 0x1f) << 24 | (self.raw_data[1] as u32 & 0x3f) << 18 | (self.raw_data[2] as u32 & 0x0f) << 14 | (self.raw_data[3] as u32) << 6 | (self.raw_data[4] as u32 & 0x3f)
+        (u32::from(self.raw_data[0]) & 0x1f) << 24 | (u32::from(self.raw_data[1]) & 0x3f) << 18 | (u32::from(self.raw_data[2]) & 0x0f) << 14 | u32::from(self.raw_data[3]) << 6 | (u32::from(self.raw_data[4]) & 0x3f)
     }
 
     /// Returns the DLC as received (0 to 15): 9 to 15 mean 8 bytes of data, and a remote
     /// frame's is the length it asks for.
+    #[must_use]
     pub fn dlc(&self) -> u8 {
         self.raw_data[5] & 0x0f
     }
 
     /// Returns the message data.
+    #[must_use]
     pub fn data(&self) -> &[u8] {
         let len = (self.raw_data[5] & 0x0f).min(8) as usize;
         &self.raw_data[6..6 + len]
@@ -413,7 +443,7 @@ mod tests {
         };
         assert_eq!(msg.standard_id(), 0x123);
         assert_eq!(msg.data(), &[1, 2, 3]);
-        assert_eq!(msg.timestamp(), 0x060504030201);
+        assert_eq!(msg.timestamp(), 0x0605_0403_0201);
     }
 
     #[test]

@@ -12,6 +12,10 @@ pub const KVASER_VID: u16 = 0x0bfd;
 ///
 /// Enumerating the devices may block. Devices are matched by vendor id.
 ///
+/// # Errors
+///
+/// If the system's USB devices can't be listed.
+///
 /// ```no_run
 /// #[tokio::main]
 /// async fn main() {
@@ -34,11 +38,13 @@ pub struct DeviceInfo {
 
 impl DeviceInfo {
     /// The manufacturer string reported by the device, if any.
+    #[must_use]
     pub fn manufacturer(&self) -> Option<&str> {
         self.inner.manufacturer_string()
     }
 
     /// The product string reported by the device, if any.
+    #[must_use]
     pub fn product_name(&self) -> Option<&str> {
         self.inner.product_string()
     }
@@ -50,16 +56,19 @@ impl DeviceInfo {
     ///
     /// See [`card_info()`][crate::KvaserLeaf::card_info()]
     /// and [`CardInfo::serial_number()`][crate::message::CardInfo::serial_number()].
+    #[must_use]
     pub fn serial_number(&self) -> Option<&str> {
         self.inner.serial_number()
     }
 
     /// The device's vendor id.
+    #[must_use]
     pub fn vendor_id(&self) -> u16 {
         self.inner.vendor_id()
     }
 
     /// The device's product id.
+    #[must_use]
     pub fn product_id(&self) -> u16 {
         self.inner.product_id()
     }
@@ -67,6 +76,7 @@ impl DeviceInfo {
     /// Consumes the `DeviceInfo`, returning the underlying nusb [`DeviceInfo`]
     ///
     /// [`DeviceInfo`]: nusb::DeviceInfo
+    #[must_use]
     pub fn into_inner(self) -> nusb::DeviceInfo {
         self.inner
     }

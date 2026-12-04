@@ -54,7 +54,7 @@ mod enumeration;
 pub mod message;
 
 pub use enumeration::{DeviceInfo, list_devices};
-use message::*;
+use message::{CardInfo, KvaserMessage, TransmitMessage, bus_status, flags};
 
 use can_hal::async_channel::{AsyncReceive, AsyncTransmit};
 use can_hal::{BusState, BusStatus, CanFrame, CanId, ErrorCounters, Timestamped};
@@ -125,7 +125,7 @@ impl From<std::io::Error> for Error {
 
 impl core::error::Error for Error {}
 
-/// Interface to a KvaserLeaf device.
+/// Interface to a Kvaser Leaf device.
 pub struct KvaserLeaf {
     sink: FramedWrite<EndpointWrite<Bulk>, KvaserCodec>,
     stream: FramedRead<EndpointRead<Bulk>, KvaserCodec>,
@@ -134,6 +134,11 @@ pub struct KvaserLeaf {
 
 impl KvaserLeaf {
     /// Open a Kvaser Leaf device from its USB information.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UsbError`] if the device or its interface can't be opened, and as
+    /// [`card_info`](Self::card_info) if it doesn't answer a request for its software information.
     pub async fn from_info(info: DeviceInfo) -> Result<Self, Error> {
         let device = info.into_inner().open().await?;
 
@@ -164,7 +169,10 @@ impl KvaserLeaf {
 
     /// Return information on the adapter, such as its model and serial number.
     ///
-    /// Returns [`Error::Timeout`] if the device does not respond within one second.
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] if the device does not respond within one second, [`Error::IoError`] if
+    /// the request can't be sent, and [`Error::DeviceClosed`] if the device goes.
     pub async fn card_info(&mut self) -> Result<CardInfo, Error> {
         let request = KvaserMessage::GetCardInfo { transaction: 0x22, level: 0 };
         self.request(request, |msg| match msg {
@@ -175,6 +183,7 @@ impl KvaserLeaf {
     }
 
     /// The maximum number of transmit messages the device can have awaiting acknowledgement.
+    #[must_use]
     pub fn max_outstanding_tx(&self) -> u16 {
         self.max_outstanding_tx
     }
@@ -194,6 +203,10 @@ impl KvaserLeaf {
     }
 
     /// Set the CAN bus parameters.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IoError`] if the request can't be sent.
     pub async fn set_bus_params(&mut self, bit_rate: u32, tseg1: u8, tseg2: u8, sjw: u8, no_samp: u8) -> Result<(), Error> {
         let request = KvaserMessage::SetBusParams {
             transaction: 0x10,
@@ -208,6 +221,10 @@ impl KvaserLeaf {
     }
 
     /// Start the device and go on-bus.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IoError`] if the requests can't be sent.
     pub async fn start(&mut self) -> Result<(), Error> {
         self.sink.feed(KvaserMessage::SetDriverMode { transaction: 0x15, channel: 0, mode: 1 }).await?;
         self.sink.feed(KvaserMessage::StartChip { transaction: 0x22, channel: 0 }).await?;
@@ -235,6 +252,7 @@ impl KvaserLeaf {
     ///
     /// # Panics
     /// Panics if called outside a Tokio runtime.
+    #[must_use]
     pub fn channels(self) -> (impl AsyncTransmit<Error = Error> + BusStatus<Error = Error>, impl AsyncReceive<Error = Error, Timestamp = u64> + BusStatus<Error = Error>) {
         let (transmit, receive, task) = flow_controlled(self.sink, self.stream, self.max_outstanding_tx);
         tokio::spawn(task);
@@ -244,6 +262,7 @@ impl KvaserLeaf {
     /// Return write and read USB endpoints for interacting with the device at a low level.
     ///
     /// Any data buffered by the codec (unsent writes or partially decoded reads) is discarded.
+    #[must_use]
     pub fn endpoints(self) -> (EndpointWrite<Bulk>, EndpointRead<Bulk>) {
         (self.sink.into_inner(), self.stream.into_inner())
     }
@@ -331,7 +350,7 @@ where
             }
             Ok(msg) => {
                 errors_seen |= is_error_frame(&msg);
-                if let Some(frame) = received_frame(msg)
+                if let Some(frame) = received_frame(&msg)
                     && let Err(TrySendError::Full(_)) = frames.try_send(Ok(frame))
                 {
                     warn!("Receive queue full, dropping frame");
@@ -518,8 +537,8 @@ fn is_error_frame(msg: &KvaserMessage) -> bool {
 /// Convert a received message to a CAN frame, data or remote, with its DLC as received.
 ///
 /// Returns `None` for other messages, and for error frames.
-fn received_frame(msg: KvaserMessage) -> Option<Timestamped<CanFrame, u64>> {
-    let (msg_flags, timestamp, id, dlc, data) = match &msg {
+fn received_frame(msg: &KvaserMessage) -> Option<Timestamped<CanFrame, u64>> {
+    let (msg_flags, timestamp, id, dlc, data) = match msg {
         KvaserMessage::LogMessage { flags, timestamp, extended, id, dlc, data, .. } => {
             let id = if *extended { CanId::Extended(*id) } else { CanId::Standard((*id & 0x7ff) as u16) };
             (*flags, *timestamp, id, (*dlc).min(15), data.as_slice())
@@ -601,25 +620,25 @@ mod tests {
 
     #[test]
     fn test_received_frame() {
-        let frame = received_frame(log_message(0, false, 0x123, 3)).unwrap();
+        let frame = received_frame(&log_message(0, false, 0x123, 3)).unwrap();
         assert_eq!(*frame.timestamp(), 42);
         assert_eq!(frame.frame().id(), CanId::Standard(0x123));
         assert_eq!(frame.frame().data(), &[1, 2, 3]);
 
-        let frame = received_frame(log_message(0, true, 0x12345, 8)).unwrap();
+        let frame = received_frame(&log_message(0, true, 0x12345, 8)).unwrap();
         assert_eq!(frame.frame().id(), CanId::Extended(0x12345));
     }
 
     #[test]
     fn test_received_frame_dlc_over_8() {
-        let frame = received_frame(log_message(0, false, 0x123, 15)).unwrap();
+        let frame = received_frame(&log_message(0, false, 0x123, 15)).unwrap();
         assert_eq!(frame.frame().data(), &[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(frame.frame().dlc(), 15);
     }
 
     #[test]
     fn test_received_remote_frame() {
-        let frame = received_frame(log_message(flags::REMOTE_FRAME, true, 0x12345, 3)).unwrap();
+        let frame = received_frame(&log_message(flags::REMOTE_FRAME, true, 0x12345, 3)).unwrap();
         assert_eq!(*frame.frame(), CanFrame::new_remote(CanId::Extended(0x12345), 3).unwrap());
     }
 
@@ -652,10 +671,12 @@ mod tests {
         (tx, rx, messages, sent)
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "as the stream of messages carries it")]
     fn ack(transaction: u8) -> Result<KvaserMessage, std::io::Error> {
         Ok(KvaserMessage::TransmitAcknowledge { channel: 0, transaction, data: vec![] })
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "as the stream of messages carries it")]
     fn chip_state(bus_status: u8) -> Result<KvaserMessage, std::io::Error> {
         Ok(KvaserMessage::ChipState {
             transaction: 0,
@@ -667,6 +688,7 @@ mod tests {
         })
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "as the stream of messages carries it")]
     fn error_event(tx_errors: u8, rx_errors: u8, bus_status: u8) -> Result<KvaserMessage, std::io::Error> {
         Ok(KvaserMessage::CanErrorEvent {
             transaction: 0,
@@ -682,10 +704,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_errors_bring_chip_state_requests() {
-        let (_tx, rx, messages, mut sent) = test_channels(1);
         async fn next(sent: &mut futures::channel::mpsc::UnboundedReceiver<KvaserMessage>) -> Result<Option<KvaserMessage>, tokio::time::error::Elapsed> {
             tokio::time::timeout(STATE_POLL * 2, sent.next()).await
         }
+        let (_tx, rx, messages, mut sent) = test_channels(1);
         assert!(next(&mut sent).await.is_err(), "nothing asked on a healthy bus");
 
         messages.unbounded_send(Ok(log_message(flags::ERROR_FRAME, false, 0, 0))).unwrap();
@@ -850,8 +872,8 @@ mod tests {
 
     #[test]
     fn test_received_frame_skips_errors() {
-        assert!(received_frame(log_message(flags::ERROR_FRAME, false, 0x123, 3)).is_none());
-        assert!(received_frame(log_message(flags::OVERRUN, false, 0x123, 3)).is_none());
-        assert!(received_frame(KvaserMessage::ResetCard { transaction: 0 }).is_none());
+        assert!(received_frame(&log_message(flags::ERROR_FRAME, false, 0x123, 3)).is_none());
+        assert!(received_frame(&log_message(flags::OVERRUN, false, 0x123, 3)).is_none());
+        assert!(received_frame(&KvaserMessage::ResetCard { transaction: 0 }).is_none());
     }
 }

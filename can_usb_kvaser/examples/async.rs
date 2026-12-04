@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     while let Some(result) = reader.next().await {
         if let Ok(frame) = result {
-            println!("data: {:02X?}", frame);
+            println!("data: {frame:02X?}");
         } else {
             eprintln!("error: {}", result.unwrap_err());
             break;

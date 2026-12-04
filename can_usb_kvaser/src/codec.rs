@@ -55,6 +55,7 @@ impl Encoder<KvaserMessage> for KvaserCodec {
     fn encode(&mut self, item: KvaserMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
         let data = item.to_bytes().expect("Failed to encode message");
         dst.reserve(data.len() + 1);
+        #[expect(clippy::cast_possible_truncation, reason = "a message, with its length byte, is at most 32 bytes")]
         dst.put_u8((data.len() + 1) as u8);
         dst.put_slice(&data);
         Ok(())
