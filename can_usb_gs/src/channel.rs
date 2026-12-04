@@ -310,6 +310,25 @@ pub(crate) struct Shared {
     /// Signalled once something more is ready for a confirmed channel (an
     /// event queued, a report lost), and once the reader has stopped.
     pub(crate) arrived: Notify,
+    /// A confirmed channel's running counts, kept by the reader.
+    pub(crate) counts: Counts,
+}
+
+/// The counts behind a confirmed channel's
+/// [`Statistics`](can_hal::Statistics).
+#[derive(Default)]
+pub(crate) struct Counts {
+    /// Frames received.
+    pub(crate) rx_frames: AtomicU64,
+    /// Frames received and dropped, as the queue was full.
+    pub(crate) rx_dropped: AtomicU64,
+    /// Frames the device echoed as sent.
+    pub(crate) tx_frames: AtomicU64,
+    /// Frames given up: echoed as not sent (aborts aside), or not taken by
+    /// the device.
+    pub(crate) tx_failed: AtomicU64,
+    /// Bus errors the device reported.
+    pub(crate) bus_errors: AtomicU64,
 }
 
 impl Shared {
@@ -327,7 +346,13 @@ impl Shared {
             lost: Mutex::new(Vec::new()),
             queued: AtomicUsize::new(0),
             arrived: Notify::new(),
+            counts: Counts::default(),
         }
+    }
+
+    /// The times the device flagged a frame as coming after frames it lost.
+    pub(crate) fn overflows(&self) -> u64 {
+        self.overflows.load(Ordering::Relaxed)
     }
 
     pub(crate) fn bus(&self) -> (BusState, ErrorCounters) {
@@ -567,7 +592,7 @@ impl Receiver {
     /// Frames the device reported losing (its receive queue overflowed).
     #[must_use]
     pub fn overflows(&self) -> u64 {
-        self.shared.overflows.load(Ordering::Relaxed)
+        self.shared.overflows()
     }
 }
 
@@ -683,10 +708,14 @@ impl Sink {
                 let event = match output {
                     Some(Output::Event(Event::Received(received))) => Some(can_hal::Event::Received(received)),
                     Some(Output::Transmitted { id, outcome }) => {
-                        let event = can_hal::Event::Transmitted {
-                            id,
-                            outcome: crate::confirmed::outcome(outcome),
-                        };
+                        let outcome = crate::confirmed::outcome(outcome);
+                        // Aborts are counted as neither.
+                        if matches!(outcome, can_hal::Outcome::Sent(_)) {
+                            shared.counts.tx_frames.fetch_add(1, Ordering::Relaxed);
+                        } else if matches!(outcome, can_hal::Outcome::Failed(_)) {
+                            shared.counts.tx_failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let event = can_hal::Event::Transmitted { id, outcome };
                         // A report must not go missing: room is kept for it,
                         // and if there were none the channel would make it
                         // unconfirmed instead.
@@ -698,6 +727,9 @@ impl Sink {
                     }
                     Some(Output::Event(Event::Error(ErrorFrame { class, data, .. }))) => {
                         bus_error = bus_error_kind(class, data).map(can_hal::Event::BusError);
+                        if bus_error.is_some() {
+                            shared.counts.bus_errors.fetch_add(1, Ordering::Relaxed);
+                        }
                         let was = shared.warning.load(Ordering::Relaxed);
                         let now = at_warning(class, data, was);
                         if now != was {
@@ -721,7 +753,15 @@ impl Sink {
                 // bus errors for the changes too: a reader that falls behind
                 // loses frames first, and never a report.
                 let mut sent = true;
-                for (event, keep) in [(event, KEEP_FOR_STATE), (bus_error, KEEP_FOR_STATE), (rising, KEEP_FOR_REPORTS), (changed, KEEP_FOR_REPORTS), (falling, KEEP_FOR_REPORTS)] {
+                // Only a received frame.
+                if let Some(event) = event {
+                    shared.counts.rx_frames.fetch_add(1, Ordering::Relaxed);
+                    if !crate::confirmed::enqueue(events, shared, event, KEEP_FOR_STATE) {
+                        shared.counts.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                        sent = false;
+                    }
+                }
+                for (event, keep) in [(bus_error, KEEP_FOR_STATE), (rising, KEEP_FOR_REPORTS), (changed, KEEP_FOR_REPORTS), (falling, KEEP_FOR_REPORTS)] {
                     if let Some(event) = event {
                         sent &= crate::confirmed::enqueue(events, shared, event, keep);
                     }

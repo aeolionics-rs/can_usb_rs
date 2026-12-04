@@ -22,7 +22,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use can_hal::async_channel::AsyncReceiveEvents;
-use can_hal::{Abort, AbortError, BusState, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Frame, Outcome, ReceiveEvents, Timestamped, TransmitId, TryTransmitError};
+use can_hal::{Abort, AbortError, BusState, BusStatistics, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Frame, Outcome, ReceiveEvents, Statistics, Timestamped, TransmitId, TryTransmitError};
 use gs_usb_protocol::{AbortRequest, FD_TS_LEN, Request, feature};
 use nusb::transfer::{Buffer, Bulk, Completion, In, Out};
 use nusb::{Endpoint, Interface, MaybeFuture};
@@ -90,6 +90,8 @@ pub struct ConfirmedChannel {
     channel: u8,
     fd: bool,
     listen_only: bool,
+    /// Whether the device reports bus errors, and so they are counted.
+    bus_errors: bool,
     shared: Arc<Shared>,
     guard: Arc<Guard>,
     events: EventQueue<Event<Frame, Timestamp>>,
@@ -124,6 +126,7 @@ pub(crate) fn open(interface: &Interface, index: u16, channel: u8, endpoints: (u
         channel,
         fd: settings.data.is_some(),
         listen_only: settings.listen_only,
+        bus_errors: settings.bus_errors,
         shared,
         guard,
         events,
@@ -235,6 +238,7 @@ impl ConfirmedChannel {
                 })
             };
             if let Some(id) = failed {
+                self.shared.counts.tx_failed.fetch_add(1, Ordering::Relaxed);
                 self.report(id, Outcome::Failed(Failure::GaveUp));
             }
         }
@@ -525,6 +529,31 @@ impl BusStatus for ConfirmedChannel {
     /// As of the last error frame that carried them.
     fn error_counters(&self) -> Result<ErrorCounters, Error> {
         Ok(self.shared.bus().1)
+    }
+}
+
+/// The counts since the channel started. Arbitration lost isn't counted,
+/// as `gs_usb` devices don't report it per attempt; bus errors are counted
+/// only if the channel was started with
+/// [`Settings::bus_errors`](crate::Settings::bus_errors), as otherwise
+/// the device doesn't report them. Overruns are the times the device
+/// flagged a frame as coming after frames it lost, which may be more than
+/// one each.
+impl Statistics for ConfirmedChannel {
+    type Error = Error;
+
+    fn statistics(&self) -> Result<BusStatistics, Error> {
+        let counts = &self.shared.counts;
+        let load = |count: &std::sync::atomic::AtomicU64| count.load(Ordering::Relaxed);
+        let overruns = self.shared.overflows();
+        let mut statistics = BusStatistics::default();
+        statistics.rx_frames = Some(load(&counts.rx_frames));
+        statistics.tx_frames = Some(load(&counts.tx_frames));
+        statistics.rx_dropped = Some(load(&counts.rx_dropped) + overruns);
+        statistics.rx_overruns = Some(overruns);
+        statistics.bus_errors = self.bus_errors.then(|| load(&counts.bus_errors));
+        statistics.tx_failed = Some(load(&counts.tx_failed));
+        Ok(statistics)
     }
 }
 
