@@ -5,7 +5,8 @@
 //! Starts a `gs_usb` device with transmit confirmation for can-hal's
 //! confirmed transmission and sends frames through [`ConfirmedTransmit`],
 //! printing every [`Event`] in the order it comes: frames received, each
-//! transmission's outcome, changes of bus state. Events are read with the
+//! transmission's outcome, changes of bus state; and at the end the
+//! channel's [`Statistics`]. Events are read with the
 //! blocking [`ReceiveEvents`], or with `--async` with [`AsyncReceiveEvents`]
 //! (each wait given up after 10 ms, which loses nothing as the wait is
 //! cancel-safe). A plain `main` with a tokio runtime alongside for the
@@ -21,7 +22,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use can_hal::async_channel::AsyncReceiveEvents;
-use can_hal::{CanFrame, CanId, ConfirmedTransmit, Event, ReceiveEvents, SamplePoint, TransmitId, TryTransmitError};
+use can_hal::{CanFrame, CanId, ConfirmedTransmit, Event, ReceiveEvents, SamplePoint, Statistics, TransmitId, TryTransmitError};
 use can_usb_gs::{ConfirmedChannel, GsUsb, Settings, list_devices};
 use clap::Parser;
 
@@ -137,5 +138,6 @@ fn main() -> Result<(), can_usb_gs::Error> {
             None => {}
         }
     }
+    println!("{:?}", channel.statistics()?);
     Ok(())
 }
