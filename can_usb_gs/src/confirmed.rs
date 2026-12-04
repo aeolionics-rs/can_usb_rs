@@ -22,7 +22,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use can_hal::async_channel::AsyncReceiveEvents;
-use can_hal::{Abort, AbortError, BusState, BusStatistics, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Frame, Outcome, ReceiveEvents, Statistics, Timestamped, TransmitId, TryTransmitError};
+use can_hal::{Abort, AbortError, BusState, BusStatistics, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Frame, Outcome, ReceiveEvents, Recover, Statistics, Timestamped, TransmitId, TryTransmitError};
 use gs_usb_protocol::{AbortRequest, FD_TS_LEN, Request, feature};
 use nusb::transfer::{Buffer, Bulk, Completion, In, Out};
 use nusb::{Endpoint, Interface, MaybeFuture};
@@ -529,6 +529,20 @@ impl BusStatus for ConfirmedChannel {
     /// As of the last error frame that carried them.
     fn error_counters(&self) -> Result<ErrorCounters, Error> {
         Ok(self.shared.bus().1)
+    }
+}
+
+/// Does nothing: the device recovers from bus-off by itself, as candleLight
+/// and ferrocan do, and the channel reports the return as the device's
+/// error frames say it ([`Event::BusStateChanged`]). A device that stays
+/// off the bus until the host acts would need the channel reset and
+/// started again, and `gs_usb` doesn't say what a device does at a reset
+/// with frames still waiting for their echo.
+impl Recover for ConfirmedChannel {
+    type Error = Error;
+
+    fn recover(&mut self) -> Result<(), Error> {
+        Ok(())
     }
 }
 
