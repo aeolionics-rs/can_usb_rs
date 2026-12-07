@@ -58,8 +58,8 @@ const NO_TRANSACTION: u8 = 0;
 /// Bus state changes come as [`Event::BusStateChanged`]. The device sends its state when asked,
 /// and with some errors, not when it improves, so the channel asks for it every 250 ms while it
 /// reports errors or isn't error active. It reports neither its error counters (0 even when error
-/// passive on a Leaf Light v2) nor the kind of a bus error, so there are no
-/// [`Event::ErrorWarning`]s or [`Event::BusError`]s.
+/// passive on a Leaf Light v2) nor the kind of a bus error, so its state is never
+/// [`BusState::ErrorWarning`], and there are no [`Event::BusError`]s.
 ///
 /// A frame counts against the [`capacity`](ConfirmedTransmit::capacity) until its report is
 /// taken, so there is always room in the queue for the reports: a reader that falls behind loses

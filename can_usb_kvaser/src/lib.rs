@@ -388,8 +388,10 @@ impl Default for Bus {
 }
 
 impl Bus {
-    /// Keep the state a chip state or CAN error event reports. The device sets its passive bit at the
-    /// warning limit (96), so [`BusState::ErrorPassive`] can come with counters under 128.
+    /// Keep the state a chip state or CAN error event reports. The device reports no error counters
+    /// (0 even when error passive, on a Leaf Light v2 with firmware 4.23 and 4.33), so its state is
+    /// what its status bits say, as Linux's driver and Kvaser's `CANlib` take them: never
+    /// [`BusState::ErrorWarning`].
     pub(crate) fn update(&self, status: u8, counters: ErrorCounters) {
         let state = if status & (bus_status::BUS_OFF | bus_status::BUS_RESET) != 0 {
             BusState::BusOff

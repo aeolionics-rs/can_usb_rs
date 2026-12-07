@@ -132,7 +132,6 @@ fn main() -> Result<(), can_usb_gs::Error> {
             }
             Some(Event::Received(received)) => println!("rx {:?} {:02X?}", received.frame().id(), received.frame().data()),
             Some(Event::BusStateChanged(state)) => println!("bus {state:?}"),
-            Some(Event::ErrorWarning(warning)) => println!("error warning {warning}"),
             Some(Event::BusError(kind)) => println!("bus error {kind:?}"),
             Some(other) => println!("{other:?}"),
             None => {}
