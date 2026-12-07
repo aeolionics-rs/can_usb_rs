@@ -9,7 +9,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -298,9 +298,6 @@ pub(crate) struct Shared {
     /// Whether the channel was started with transmit confirmation, so that
     /// echoes say when a frame wasn't sent.
     pub(crate) tx_confirmation: bool,
-    /// Whether an error counter is at the warning level (96) or above, as
-    /// the device's error frames last said.
-    warning: AtomicBool,
     /// A confirmed channel's transmissions whose reports the reader couldn't
     /// queue: the channel reports them [`Failure::Unconfirmed`](can_hal::Failure::Unconfirmed).
     pub(crate) lost: Mutex<Vec<TransmitId>>,
@@ -342,7 +339,6 @@ impl Shared {
             sent: AtomicU64::new(0),
             sent_by_slot: std::array::from_fn(|_| AtomicU32::new(0)),
             tx_confirmation,
-            warning: AtomicBool::new(false),
             lost: Mutex::new(Vec::new()),
             queued: AtomicUsize::new(0),
             arrived: Notify::new(),
@@ -704,7 +700,6 @@ impl Sink {
             },
             Self::Confirmed(events) => {
                 let mut bus_error = None;
-                let mut warning = None;
                 let event = match output {
                     Some(Output::Event(Event::Received(received))) => Some(can_hal::Event::Received(received)),
                     Some(Output::Transmitted { id, outcome }) => {
@@ -730,25 +725,12 @@ impl Sink {
                         if bus_error.is_some() {
                             shared.counts.bus_errors.fetch_add(1, Ordering::Relaxed);
                         }
-                        let was = shared.warning.load(Ordering::Relaxed);
-                        let now = at_warning(class, data, was);
-                        if now != was {
-                            shared.warning.store(now, Ordering::Relaxed);
-                            warning = Some(now);
-                        }
                         None
                     }
                     None => None,
                 };
                 let now = shared.bus().0;
                 let changed = (now != before).then_some(can_hal::Event::BusStateChanged(now));
-                // The warning level is reached on the way up before error
-                // passive, and left on the way down after it.
-                let (rising, falling) = match warning {
-                    Some(true) => (Some(can_hal::Event::ErrorWarning(true)), None),
-                    Some(false) => (None, Some(can_hal::Event::ErrorWarning(false))),
-                    None => (None, None),
-                };
                 // Changes of state leave room for the reports, and frames and
                 // bus errors for the changes too: a reader that falls behind
                 // loses frames first, and never a report.
@@ -761,7 +743,7 @@ impl Sink {
                         sent = false;
                     }
                 }
-                for (event, keep) in [(bus_error, KEEP_FOR_STATE), (rising, KEEP_FOR_REPORTS), (changed, KEEP_FOR_REPORTS), (falling, KEEP_FOR_REPORTS)] {
+                for (event, keep) in [(bus_error, KEEP_FOR_STATE), (changed, KEEP_FOR_REPORTS)] {
                     if let Some(event) = event {
                         sent &= crate::confirmed::enqueue(events, shared, event, keep);
                     }
@@ -888,12 +870,13 @@ fn handle(host: &HostFrame, timestamp: Timestamp, shared: &Shared) -> Option<Out
 fn update_bus(class: u32, data: [u8; 8], shared: &Shared) {
     let mut bus = shared.bus.lock().unwrap_or_else(PoisonError::into_inner);
     if class & can_err::CRTL != 0 {
-        // The warning level is error active to can-hal: a frame with only
-        // its flags, coming down from error passive, is a return to it.
-        let active = can_err::crtl::ACTIVE | can_err::crtl::RX_WARNING | can_err::crtl::TX_WARNING;
+        // The most severe of the flags: a frame with only the warning flags,
+        // coming down from error passive, is a return to the warning level.
         if data[1] & (can_err::crtl::RX_PASSIVE | can_err::crtl::TX_PASSIVE) != 0 {
             bus.0 = BusState::ErrorPassive;
-        } else if data[1] & active != 0 {
+        } else if data[1] & (can_err::crtl::RX_WARNING | can_err::crtl::TX_WARNING) != 0 {
+            bus.0 = BusState::ErrorWarning;
+        } else if data[1] & can_err::crtl::ACTIVE != 0 {
             bus.0 = BusState::ErrorActive;
         }
     }
@@ -906,29 +889,6 @@ fn update_bus(class: u32, data: [u8; 8], shared: &Shared) {
     if class & can_err::CNT != 0 {
         bus.1 = ErrorCounters { transmit: data[6], receive: data[7] };
     }
-}
-
-/// Whether an error counter is at the warning level (96) or above after an
-/// error frame of `class` with `data`, `was` saying whether it was before:
-/// bus-off and the passive and warning flags say it is, a restart and the
-/// active flag that it isn't.
-fn at_warning(class: u32, data: [u8; 8], was: bool) -> bool {
-    if class & can_err::BUSOFF != 0 {
-        return true;
-    }
-    if class & can_err::RESTARTED != 0 {
-        return false;
-    }
-    if class & can_err::CRTL != 0 {
-        let raised = can_err::crtl::RX_WARNING | can_err::crtl::TX_WARNING | can_err::crtl::RX_PASSIVE | can_err::crtl::TX_PASSIVE;
-        if data[1] & raised != 0 {
-            return true;
-        }
-        if data[1] & can_err::crtl::ACTIVE != 0 {
-            return false;
-        }
-    }
-    was
 }
 
 /// The bus error an error frame of `class` with `data` reports, if any:
@@ -1080,19 +1040,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_warning_level_from_error_frames() {
-        let crtl = |flags: u8| (can_err::CRTL, [0, flags, 0, 0, 0, 0, 0, 0]);
-        let (class, data) = crtl(can_err::crtl::TX_WARNING);
-        assert!(at_warning(class, data, false));
-        let (class, data) = crtl(can_err::crtl::RX_PASSIVE);
-        assert!(at_warning(class, data, false));
-        let (class, data) = crtl(can_err::crtl::ACTIVE);
-        assert!(!at_warning(class, data, true));
-        assert!(at_warning(can_err::BUSOFF, [0; 8], false));
-        assert!(!at_warning(can_err::RESTARTED, [0; 8], true));
+    fn the_bus_state_from_error_frames() {
+        let shared = shared();
+        let crtl = |flags: u8| [0, flags, 0, 0, 0, 0, 0, 0];
+        let state = |class, data| {
+            update_bus(class, data, &shared);
+            shared.bus().0
+        };
+        assert_eq!(state(can_err::CRTL, crtl(can_err::crtl::TX_WARNING)), BusState::ErrorWarning);
         // A bus error alone says nothing of it.
-        assert!(at_warning(can_err::PROT | can_err::BUSERROR, [0; 8], true));
-        assert!(!at_warning(can_err::PROT | can_err::BUSERROR, [0; 8], false));
+        assert_eq!(state(can_err::PROT | can_err::BUSERROR, [0; 8]), BusState::ErrorWarning);
+        assert_eq!(state(can_err::CRTL, crtl(can_err::crtl::RX_PASSIVE | can_err::crtl::TX_WARNING)), BusState::ErrorPassive);
+        assert_eq!(state(can_err::BUSOFF, [0; 8]), BusState::BusOff);
+        assert_eq!(state(can_err::RESTARTED, [0; 8]), BusState::ErrorActive);
+        assert_eq!(state(can_err::CRTL, crtl(can_err::crtl::RX_WARNING)), BusState::ErrorWarning);
+        assert_eq!(state(can_err::CRTL, crtl(can_err::crtl::ACTIVE)), BusState::ErrorActive);
     }
 
     #[test]
@@ -1120,18 +1082,17 @@ mod tests {
     }
 
     #[test]
-    fn down_from_passive_to_the_warning_level_is_active() {
+    fn down_from_passive_to_the_warning_level() {
         let shared = shared();
         update_bus(can_err::CRTL | can_err::CNT, [0, can_err::crtl::RX_PASSIVE, 0, 0, 0, 0, 0, 128], &shared);
         assert_eq!(shared.bus().0, BusState::ErrorPassive);
         update_bus(can_err::CRTL | can_err::CNT, [0, can_err::crtl::RX_WARNING, 0, 0, 0, 0, 0, 120], &shared);
-        assert_eq!(shared.bus().0, BusState::ErrorActive);
-        assert!(at_warning(can_err::CRTL, [0, can_err::crtl::RX_WARNING, 0, 0, 0, 0, 0, 0], true));
+        assert_eq!(shared.bus().0, BusState::ErrorWarning);
         // candleLight sets both counters' flags together.
         update_bus(can_err::CRTL, [0, can_err::crtl::RX_PASSIVE | can_err::crtl::TX_PASSIVE, 0, 0, 0, 0, 0, 0], &shared);
         assert_eq!(shared.bus().0, BusState::ErrorPassive);
         update_bus(can_err::CRTL, [0, can_err::crtl::RX_WARNING | can_err::crtl::TX_WARNING, 0, 0, 0, 0, 0, 0], &shared);
-        assert_eq!(shared.bus().0, BusState::ErrorActive);
+        assert_eq!(shared.bus().0, BusState::ErrorWarning);
     }
 
     #[test]

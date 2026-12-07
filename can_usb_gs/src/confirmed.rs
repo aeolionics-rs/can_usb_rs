@@ -41,9 +41,8 @@ const EVENT_QUEUE_LEN: usize = 1024;
 pub(crate) const KEEP_FOR_REPORTS: usize = ECHO_SLOTS;
 
 /// The places that received frames and bus errors leave free: those for
-/// the reports, and for the changes one error frame can make (of bus state
-/// and of the warning level).
-pub(crate) const KEEP_FOR_STATE: usize = KEEP_FOR_REPORTS + 2;
+/// the reports, and for the change of bus state one error frame can make.
+pub(crate) const KEEP_FOR_STATE: usize = KEEP_FOR_REPORTS + 1;
 
 /// Queues `event` for the channel if `keep` places would still be free
 /// after it.
@@ -70,8 +69,8 @@ pub(crate) fn enqueue<E>(events: &SyncSender<E>, shared: &Shared, event: E, keep
 /// [`AsyncReceiveEvents`]; either way the channel needs a tokio runtime
 /// running, as the device is read by a task of its own.
 ///
-/// The device's error frames come as [`Event::BusStateChanged`],
-/// [`Event::ErrorWarning`] and, if the channel was started with
+/// The device's error frames come as [`Event::BusStateChanged`] and, if
+/// the channel was started with
 /// [`Settings::bus_errors`](crate::Settings::bus_errors),
 /// [`Event::BusError`]; what else they say (lost arbitration, overflows)
 /// isn't passed on.
@@ -354,7 +353,6 @@ impl ConfirmedChannel {
                 }
                 Event::Transmitted { id, outcome } => Event::Transmitted { id, outcome },
                 Event::BusStateChanged(state) => Event::BusStateChanged(state),
-                Event::ErrorWarning(warning) => Event::ErrorWarning(warning),
                 Event::BusError(kind) => Event::BusError(kind),
                 // Kinds can-hal adds later.
                 _ => continue,
