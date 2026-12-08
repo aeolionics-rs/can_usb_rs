@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use can_hal::async_channel::AsyncReceiveEvents;
-use can_hal::{BusState, BusStatistics, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Outcome, ReceiveEvents, Recover, Statistics, TransmitId, TryTransmitError};
+use can_hal::{BusState, BusStatistics, BusStatus, CanFrame, ConfirmedTransmit, ErrorCounters, Event, Failure, Outcome, ReceiveEvents, Statistics, TransmitId, TryTransmitError};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, warn};
@@ -65,6 +65,9 @@ const NO_TRANSACTION: u8 = 0;
 /// taken, so there is always room in the queue for the reports: a reader that falls behind loses
 /// received frames (counted as dropped) and never a report. Were one not queued all the same, it
 /// would be made here as [`Failure::Unconfirmed`].
+///
+/// There is nothing to do to recover from bus-off: the device recovers by itself, and the channel
+/// reports the return as the chip state it asks for says it ([`Event::BusStateChanged`]).
 pub struct ConfirmedChannel {
     shared: Arc<Shared>,
     events: EventQueue<Event<CanFrame, u64>>,
@@ -511,16 +514,6 @@ impl BusStatus for ConfirmedChannel {
     }
 }
 
-/// Does nothing: the device recovers from bus-off by itself, and the channel reports the return
-/// as the chip state it asks for says it ([`Event::BusStateChanged`]).
-impl Recover for ConfirmedChannel {
-    type Error = Error;
-
-    fn recover(&mut self) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
 /// The counts since the channel started. Arbitration lost isn't counted, as the device doesn't
 /// report it per attempt. Bus errors are the error frames the device reports. Overruns are the
 /// frames the device flagged as coming after frames it lost, which may be more than one each.
@@ -768,7 +761,6 @@ mod tests {
         assert!(matches!(event(&mut channel).await, Event::BusStateChanged(BusState::ErrorPassive)));
         assert!(matches!(event(&mut channel).await, Event::BusStateChanged(BusState::ErrorActive)));
         assert_eq!(channel.bus_state().unwrap(), BusState::ErrorActive);
-        assert!(channel.recover().is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread")]
