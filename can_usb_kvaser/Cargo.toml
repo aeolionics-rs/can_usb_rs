@@ -14,7 +14,7 @@ async = []
 [dependencies]
 bytes = "1.12.1"
 can-hal-rs = { version = "0.5", git = "https://github.com/aeolionics-rs/can-hal-rs", branch = "aeolionics", features = ["async"] }
-deku = "0.20.3"
+deku = "0.21"
 futures = "0.3.34"
 nusb = { version = "0.2.7", features = ["tokio"] }
 tokio = { version = "1.53.1", features = ["macros", "rt", "sync", "time"] }
